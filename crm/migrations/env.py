@@ -19,6 +19,7 @@ from sqlalchemy import engine_from_config, pool
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import crm.models  # noqa: E402,F401  (registers every ORM table on Base.metadata)
+from crm.migrations.helpers import TRGM_INDEX_SKIP_ENV_VAR, trgm_index_disabled  # noqa: E402
 from crm.shared.base import Base  # noqa: E402
 
 config = context.config
@@ -33,6 +34,14 @@ target_metadata = Base.metadata
 #: ``crm_interaction`` is created by the interaction ticket, and only its
 #: ``lead_id`` foreign key is managed here.
 EXCLUDED_TABLES = ("crm_interaction",)
+
+#: Indexes that exist only when the server ships pg_trgm.  They are compared
+#: normally, except for a test run that pinned them off through the switch.
+STAYS_WITH_THE_MIGRATION = (
+    ("ix_crm_lead_company_name_trgm", "ix_crm_lead_company_name_prefix")
+    if trgm_index_disabled()
+    else ()
+)
 
 
 def _database_url() -> str:
@@ -63,11 +72,18 @@ def _include_object(obj, name, type_, reflected, compare_to) -> bool:
 
     if type_ == "table" and reflected and name in EXCLUDED_TABLES:
         return False
-    table = getattr(obj, "table", None); table = getattr(table, "name", None)
+    table = getattr(obj, "table", None)
+    table = getattr(table, "name", None)
     if type_ == "index" and reflected and table in EXCLUDED_TABLES:
         return False
+    # The company-name indexes are created by revision 0001 and need pg_trgm.
+    # A test run on a server without contrib pins them off (the switch is off
+    # by default and no deployment sets it); the comparison then skips exactly
+    # those two names, on both sides, so their absence cannot be mistaken for
+    # drift and cannot hide drift in the rest of the schema either.
+    if STAYS_WITH_THE_MIGRATION and name in STAYS_WITH_THE_MIGRATION:
+        return False
     return True
-
 
 def _configure(**options) -> None:
     context.configure(

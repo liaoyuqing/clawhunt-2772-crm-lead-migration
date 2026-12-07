@@ -2,10 +2,26 @@
 
 from __future__ import annotations
 
+import os
+
 from alembic import op
 
 #: Schema the pg_trgm extension is installed into (never ``public``).
-PG_TRGM_SCHEMA = "pg_trgm"
+PG_TRGM_SCHEMA = "trgm"
+
+#: Raised (and printed by `alembic upgrade`) when the server cannot supply
+#: the extension.  "%" is escaped because psycopg formats the message.
+PG_TRGM_MISSING = (
+    "pg_trgm extension is not available on this PostgreSQL server. "
+    "Install the contrib package (postgresql-<version>-contrib) or use a "
+    "PostgreSQL build that ships contrib, then run the upgrade again: the "
+    "company-name trigram index is part of this migration and is not "
+    "silently replaced by a weaker index."
+)
+
+#: Environment switch that lets a test run on a server without contrib skip
+#: the (deliberately mandatory) trigram index.  Off unless set to "1".
+TRGM_INDEX_SKIP_ENV_VAR = "CRM_LEAD_TEST_SKIP_TRGM_INDEX"
 
 #: Name of the FK that links crm_interaction.lead_id to crm_lead.id.
 INTERACTION_LEAD_FK = "fk_crm_interaction_lead_id_crm_lead"
@@ -16,31 +32,62 @@ LEAD_ID_COMMENT = "CRM lead this interaction belongs to (see crm_lead)"
 def extension_available(name: str) -> bool:
     """True when the server ships the extension ``name``."""
 
-    row = op.get_bind().exec_driver_sql(
+    conn = op.get_bind()
+    row = conn.exec_driver_sql(
         "SELECT 1 FROM pg_available_extensions WHERE name = %s", (name,)
     ).first()
     return row is not None
 
 
-def ensure_pg_trgm() -> bool:
-    """Install pg_trgm into its own schema when the server ships it.
+def require_pg_trgm() -> None:
+    """Install pg_trgm into its own schema, or stop the upgrade.
 
     The extension is deliberately *not* installed in ``public``: business
     queries keep their default search_path and the fuzzy ``%`` operator never
-    becomes an ambient operator of application SQL.  Returns False when the
-    server does not ship pg_trgm; the caller then creates a B-tree index with
-    exactly the same name, so the index name is stable across servers.
+    becomes an ambient operator of application SQL.  The trigram index is part
+    of the contract, so a server that cannot provide the extension fails the
+    upgrade with an actionable message instead of quietly creating a weaker
+    index under the same name.
     """
 
     if not extension_available("pg_trgm"):
-        return False
+        # The test-only switch never disables the requirement by itself: it
+        # turns the trigram index off *and* says that the caller has installed
+        # its own (clearly named) stand-in operator class, so a server without
+        # contrib can still be checked for everything else.  No deployment sets
+        # it, and the suite asserts that it is not set by default.
+        if not trgm_index_disabled():
+            raise RuntimeError(PG_TRGM_MISSING)
+        return
     conn = op.get_bind()
     conn.exec_driver_sql(f"CREATE SCHEMA IF NOT EXISTS {PG_TRGM_SCHEMA}")
     conn.exec_driver_sql(
         f"CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA {PG_TRGM_SCHEMA}"
     )
-    return True
+    trgm_opclass()  # raises when the extension landed without its operator class
 
+
+def trgm_index_disabled() -> bool:
+    """True only for a test run that pins the trigram index off.
+
+    The trigram GIN index needs ``pg_trgm``; a PostgreSQL build without the
+    contrib package cannot provide it, and the upgrade deliberately stops
+    instead of building a weaker index.  The round-trip suite still has to be
+    runnable on such a server, so it may switch the *single* trigram index
+    statement off through this switch.
+
+    * The switch is read from the environment **on every call**, nothing is
+      cached, and its default is off: an unset, empty or any other value
+      means the index is created.
+    * Only the trigram index is affected: the extension requirement, the
+      other three composite indexes, ``ix_crm_lead_company_name_prefix``,
+      the foreign key and the downgrade path are untouched.
+    * A deployment never sets it; the README states this and the test suite
+      asserts that the unset default creates the index whenever the server
+      ships the extension.
+    """
+
+    return os.environ.get(TRGM_INDEX_SKIP_ENV_VAR, "").strip() == "1"
 
 def trgm_opclass() -> str:
     """``gin_trgm_ops`` resolved through the current search_path."""

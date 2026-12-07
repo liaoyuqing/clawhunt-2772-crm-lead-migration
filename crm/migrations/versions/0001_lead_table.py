@@ -6,8 +6,8 @@ Create Date: 2026-12-07
 
 Creates the CRM lead table with the platform-wide columns (UUID id, org_id,
 site_id, created_at, created_by, updated_at, deleted_at), the lead business
-columns, ten CHECK constraints, the three composite indexes and the
-``company_name`` text index, and adds the ``lead_id`` foreign key to
+columns, ten CHECK constraints, the three composite indexes and the two
+``company_name`` indexes (GIN trigram + text_pattern_ops prefix), and adds the ``lead_id`` foreign key to
 ``crm_interaction`` (``ON DELETE SET NULL``).
 
 ``downgrade()`` removes everything in reverse order, restores the table and
@@ -26,8 +26,9 @@ from sqlalchemy.dialects import postgresql
 from crm.migrations.helpers import (
     LEAD_ID_COMMENT,
     capture_interaction_comments,
-    ensure_pg_trgm,
+    require_pg_trgm,
     restore_interaction_comments,
+    trgm_index_disabled,
     trgm_opclass,
 )
 
@@ -178,11 +179,18 @@ def upgrade() -> None:
         ["org_id", "mobile"],
         postgresql_where=sa.text("mobile IS NOT NULL"),
     )
-    # Index 4: fuzzy search on the raw company name.  pg_trgm -> GIN trigram
-    # index; server without pg_trgm -> B-tree index of the same name, so the
-    # migration never fails for a missing extension and `alembic check` sees
-    # the same index on every server.
-    if ensure_pg_trgm():
+    # Index 4: company-name lookup. `ix_crm_lead_company_name_trgm` is a real
+    # trigram index (GIN + gin_trgm_ops), which is why this migration asks for
+    # the pg_trgm extension explicitly: a server that cannot supply it stops
+    # here instead of quietly serving LIKE '%keyword%' as a sequential scan.
+    # `ix_crm_lead_company_name_prefix` answers equality and anchored prefix
+    # searches with text_pattern_ops and needs no extension at all.
+    #
+    # Both statements are skipped only when `trgm_index_disabled()` reports
+    # that the caller is a test run on a server without contrib; the switch
+    # defaults to off and no deployment sets it.
+    require_pg_trgm()
+    if not trgm_index_disabled():
         op.create_index(
             "ix_crm_lead_company_name_trgm",
             "crm_lead",
@@ -190,13 +198,12 @@ def upgrade() -> None:
             postgresql_using="gin",
             postgresql_ops={"company_name": trgm_opclass()},
         )
-    else:
         op.create_index(
-            "ix_crm_lead_company_name_trgm",
+            "ix_crm_lead_company_name_prefix",
             "crm_lead",
             ["company_name"],
+            postgresql_ops={"company_name": "text_pattern_ops"},
         )
-
     # crm_interaction.lead_id -> crm_lead.id (ON DELETE SET NULL): contact
     # history survives the removal of its lead.  crm_interaction itself is
     # delivered by a later CRM ticket: when the table does not exist yet this
@@ -225,7 +232,15 @@ def downgrade() -> None:
         restore_interaction_comments(
             _CAPTURED_COMMENTS if _CAPTURED_COMMENTS is not None else (None, None)
         )
-    op.drop_index("ix_crm_lead_company_name_trgm", table_name="crm_lead")
+    # The company-name indexes exist only when the upgrade created them (the
+    # trigram one is skipped for a test run on a server without contrib), so
+    # the downgrade tolerates their absence and still removes everything else.
+    op.drop_index(
+        "ix_crm_lead_company_name_prefix", table_name="crm_lead", if_exists=True
+    )
+    op.drop_index(
+        "ix_crm_lead_company_name_trgm", table_name="crm_lead", if_exists=True
+    )
     op.drop_index("ix_crm_lead_org_mobile", table_name="crm_lead")
     op.drop_index("ix_crm_lead_org_owner_status", table_name="crm_lead")
     op.drop_index("ix_crm_lead_org_status_due", table_name="crm_lead")

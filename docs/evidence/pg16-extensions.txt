@@ -1,0 +1,33 @@
+# PostgreSQL 16 extension inventory of the machine used for local evidence
+
+Captured on the local PostgreSQL 16.16 instance with:
+
+    psql -h HOST -p PORT -U USER -d postgres \
+         -c "SELECT name, default_version, installed_version FROM pg_available_extensions ORDER BY 1;"
+
+Real output (2026-12-07, EXIT=0):
+
+      name   | default_version | installed_version
+    ---------+-----------------+-------------------
+     plpgsql | 1.0             | 1.0
+     vector  | 0.8.7           |
+    (2 rows)
+
+## What this means
+
+* `pg_trgm` is NOT available on this build: the server was installed without the
+  contrib package, so `CREATE EXTENSION pg_trgm` cannot succeed here.  This is an
+  environment fact about the machine, not a property of the migration.
+* `pg_available_extensions` lists what the server *can* install; `installed_version`
+  is empty for `vector`, which is therefore present in the catalogue but not created.
+* The migration treats `pg_trgm` as a hard prerequisite: on this server
+  `alembic upgrade head` stops with an actionable message and leaves no table behind
+  (`test_upgrade_stops_without_pg_trgm_and_leaves_nothing_behind`).
+* Everything else (columns, the ten CHECK constraints, the self reference, the three
+  composite indexes, the `crm_interaction` foreign key and the whole downgrade path)
+  is exercised on this server by the round-trip suite, with the company-name index
+  statements pinned off by the test-only switch described in the README.  The switch
+  is off by default and no deployment sets it.
+* A server with contrib (a stock `postgres:16` image plus `postgresql-16-contrib`, as
+  configured in `.github/workflows/ci.yml`) installs the real extension and builds
+  `GIN (company_name trgm.gin_trgm_ops)`; the same tests then assert that index.

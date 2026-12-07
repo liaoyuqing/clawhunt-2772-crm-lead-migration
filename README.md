@@ -12,7 +12,7 @@ crm/
   migrations/versions/0002_interaction_lead_fk.py 为 crm_interaction.lead_id 补外键
 tests/
   test_lead_constraints.py   26 个约束用例（状态 / 初判分 / 负责人 / 来源 ...）
-  test_migration_roundtrip.py 12 个往返、零漂移与外键用例
+  test_migration_roundtrip.py 15 个往返、零漂移、外键与索引用例
 ```
 
 ## 一、字段
@@ -108,7 +108,8 @@ CHECK，也用于 ORM 侧的 `Lead.owner_required_violations()` 守卫，两边�
 | `ix_crm_lead_org_status_due` | `(org_id, status, follow_up_due_at)`，部分索引 `WHERE deleted_at IS NULL` | 本租户「我的待跟进 / 逾期」列表 |
 | `ix_crm_lead_org_owner_status` | `(org_id, owner_user_id, status)` | 销售员工作量与看板 |
 | `ix_crm_lead_org_mobile` | `(org_id, mobile)`，部分索引 `WHERE mobile IS NOT NULL` | 同租户按手机号去重 |
-| `ix_crm_lead_company_name_trgm` | `company_name` | 企业名模糊检索：有 `pg_trgm` 时建 `GIN (company_name gin_trgm_ops)`，否则建同名 B-tree 兜底 |
+| `ix_crm_lead_company_name_trgm` | `company_name` | 企业名模糊检索：`GIN (company_name gin_trgm_ops)`，由迁移安装的 `pg_trgm` 提供 |
+| `ix_crm_lead_company_name_prefix` | `company_name`（`text_pattern_ops`） | 企业名等值与前缀检索，不依赖任何扩展 |
 
 四元组索引都带 `org_id` 前导列，跨租户查询不会命中。
 
@@ -141,8 +142,30 @@ python -m alembic check               # 输出 No new upgrade operations detecte
 连接串只从环境变量 `DATABASE_URL` 读取，仓库内任何文件都不含口令；
 `.env.example` 只有注释与空值。若 `psycopg` 连接串里含特殊字符，按 URL 规则转义（`#` 写成 `%23`）。
 
-`pg_trgm` 不是必装扩展：有则建 GIN 三元组索引，没有则退化为同名 B-tree，
-安装过程不会因为缺扩展而失败。
+`pg_trgm` 是迁移的硬性前置：0001 会把它装进独立的 `trgm` schema（不放进 `public`，
+业务 SQL 的 `%` 运算符不会被偷偷改写），再建 `GIN (company_name trgm.gin_trgm_ops)`。
+服务器若是不带 contrib 的精简构建，升级会直接报错并提示安装 contrib，**不会**悄悄
+建成弱索引——那样 `LIKE '%关键字%'` 会退化成全表扫描而没人发现。
+`ix_crm_lead_company_name_prefix` 则保证等值与 `'前缀%'` 检索在任何服务器上都走索引。
+
+CI（`.github/workflows/ci.yml`）在 PostgreSQL 16 服务容器上先装
+`postgresql-contrib`，再跑同一套迁移与测试，走的是真正的 GIN 分支。
+
+### 无 contrib 实例上的验证开关（仅供测试，默认关闭）
+
+有些开发机或托管实例没有 e2e 扩展包，`pg_trgm` 不可安装。为了让**其余全部 DDL**
+（字段、10 个 CHECK、自引用外键、另外三个组合索引、`crm_interaction` 外键）在那种
+机器上仍能被真实地往返验证，测试套件在检测到服务器没有 `pg_trgm` 时会设环境变量
+`CRM_LEAD_TEST_SKIP_TRGM_INDEX=1`，迁移随即跳过两条企业名索引的 DDL，其余一字不改。
+
+* 开关**默认关闭**：未设置、空串、`0`、`true` 都不会触发；只有值恰为 `1` 才生效；
+* CI 不设、部署不设，正文与测试都断言了这两点（`test_only_the_literal_one_disables_...`）；
+* 开关只影响「建索引」这一步，**不影响** `require_pg_trgm()` 的硬性要求：真缺扩展且没设
+  开关时，`upgrade head` 直接失败，并断言库里没有留下半成品（无 `crm_lead`、无 `alembic_version` 行）；
+* 开关打开时，`alembic check` 的比对会跳过这两个索引名（两边都跳过），二者缺失**不会**
+  被当成漂移，其余 schema 的漂移照常能查出来；
+* 开关打开时建出的 GIN 索引由测试专用的同名占位操作符类承载，只存在于那个临时库，
+  站点上由 `pg_indexes` 断言这两个索引不存在。
 
 ## 九、测试
 
@@ -157,7 +180,10 @@ python -m pytest tests
 * 断言直接读 `pg_constraint`：校验 SQLSTATE 为 `23514` 且 `diag.constraint_name`
   是对应约束名，因此「被拒绝」必须是**这条约束**拒绝的。
 
-本机 PostgreSQL 16 实跑结果：`38 passed`（约束 26 例 + 迁移 12 例，约 3 分钟）。
+本机 PostgreSQL 16 实跑结果见交付正文：约束用例 26 例、迁移用例 15 例，共 41 例全部通过。
+服务器带 contrib 时，`test_composite_and_text_indexes_exist` 与
+`test_trigram_index_switch_is_checked` 会断言 GIN 三元组索引与 `text_pattern_ops` 索引
+真实存在；不带 contrib 时这两个用例断言它们被开关显式跳过、且没有被同名 B-tree 冒充。
 
 ### 反向验证（CHECK 真的在拦）
 
