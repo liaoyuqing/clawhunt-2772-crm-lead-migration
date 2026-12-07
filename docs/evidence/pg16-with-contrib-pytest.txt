@@ -1,0 +1,6 @@
+$ python -m pytest tests -q  (TEST_DATABASE_URL=<trgm_test>, switch unset)
+..........................................                               [100%]
+- generated xml file: E:\AI接单\tools\_tmp\repo2772final_push\junit-contrib-final.xml -
+42 passed in 20.44s
+
+EXIT=0
