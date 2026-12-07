@@ -30,12 +30,11 @@ LEAD_TABLE = "crm_lead"
 
 
 def trigram_indexes_pinned_off() -> bool:
-    """True when this run pinned the extension-backed indexes off.
+    """True when the test switch pinned the extension-backed indexes off.
 
     The round-trip assertions always run; only the two company-name indexes
-    depend on pg_trgm, and a server without contrib skips exactly those two,
-    which the switch makes explicit and ``test_trigram_index_switch_is_checked``
-    pins in both directions.
+    depend on pg_trgm, so a server without contrib pins exactly those two off.
+    ``test_trigram_index_switch_is_checked`` pins both states of the switch.
     """
 
     from crm.migrations.helpers import trgm_index_disabled
@@ -264,14 +263,44 @@ def test_baseline_without_migration_is_detected_as_drift(engine, alembic_cfg):
 # The trigram index needs contrib; these tests pin both states of the
 # test-only switch that lets the rest of the DDL be verified without it.
 # ---------------------------------------------------------------------------
-def test_trigram_index_switch_is_checked(engine, migrated, monkeypatch):
-    """The switch is about a loadable operator class, never about a weak index.
+def test_trigram_indexes_are_real_not_a_weaker_stand_in(engine, migrated):
+    """On a server with contrib the two company-name indexes are real.
 
-    When it is off, the index is added by the migration and therefore present;
-    when it is on, the index is absent and must not be replaced by a B-tree of
-    the same name.  Its positive (extension present) assertion belongs to a
-    run on a server that ships contrib; this test pins both states so that a
-    switch left on by mistake can never pass as a quiet downgrade.
+    A B-tree under the same name would never satisfy this assertion, which is
+    why the switch cases assert absence instead of a substitute.
+    """
+
+    from crm.migrations.helpers import TRGM_INDEX_SKIP_ENV_VAR
+    from sqlalchemy import text as _text
+
+    with engine.connect() as conn:
+        has_contrib = bool(
+            conn.execute(
+                _text("SELECT count(*) FROM pg_available_extensions "
+                      "WHERE name = 'pg_trgm'")
+            ).scalar()
+        )
+    if not has_contrib:
+        pytest.skip("the server ships no contrib, so no GIN index can exist")
+    index = indexes(engine, LEAD_TABLE)
+    trigger = index["ix_crm_lead_company_name_trgm"]
+    prefix = index["ix_crm_lead_company_name_prefix"]
+    assert trigger["method"] == "gin", trigger
+    assert "gin_trgm_ops" in trigger["definition"]
+    assert prefix["method"] == "btree", prefix
+    assert "text_pattern_ops" in prefix["definition"]
+    assert os.environ.get(TRGM_INDEX_SKIP_ENV_VAR) in (None, ""), (
+        "the real-GIN case must run without the test switch"
+    )
+
+
+def test_trigram_index_switch_is_checked(engine, migrated, trigram_switch_cleared):
+    """The switch decides whether the two company-name indexes are created.
+
+    When it is off both are created: a real GIN index with the trigram operator
+    class and a text_pattern_ops index.  When it is on neither is created, and
+    a same-named B-tree is not accepted as a substitute.  The positive
+    direction also runs in CI, on a server that ships contrib.
     """
 
     from crm.migrations.helpers import TRGM_INDEX_SKIP_ENV_VAR
@@ -295,15 +324,21 @@ def test_only_the_literal_one_disables_the_trigram_index(monkeypatch):
     monkeypatch.delenv(TRGM_INDEX_SKIP_ENV_VAR, raising=False)
     assert trgm_index_disabled() is False
     for value, expected in (("", False), ("0", False), ("true", False),
-                            ("yes", False), (" 1 ", True), ("01", False)):
+                            ("yes", False), ("1 ", False), (" 1", False),
+                            ("01", False), ("1", True)):
         monkeypatch.setenv(TRGM_INDEX_SKIP_ENV_VAR, value)
         assert trgm_index_disabled() is expected, value
 
 
 def test_upgrade_stops_without_pg_trgm_and_leaves_nothing_behind(
-    db_url, alembic_cfg, monkeypatch
+    db_url, alembic_cfg, monkeypatch, trigram_switch_cleared
 ):
-    """A server without contrib fails the upgrade; no half-built table stays."""
+    """A server without contrib fails the upgrade; no half-built table stays.
+
+    The switch is forced off here: on a server that really has no contrib the
+    migrated fixture pins it on, and this case has to see the production
+    behaviour, not the pinned one.
+    """
 
     from crm.migrations import helpers
 

@@ -227,10 +227,7 @@ class Lead(UUIDPrimaryKeyMixin, OrgScopedMixin, TimestampMixin, Base):
             postgresql_where=text("mobile IS NOT NULL"),
         ),
         # Fuzzy search on the raw company name: "GIN (company_name gin_trgm_ops)"
-        # from the pg_trgm extension that migration 0001 installs into its own
-        # "trgm" schema; the operator class is named explicitly, so the index
-        # is declared identically whether or not the schema is on the
-        # search_path, and `alembic check` compares like for like.
+        # from the pg_trgm extension the migration installs.
         Index(
             "ix_crm_lead_company_name_trgm",
             "company_name",
@@ -238,7 +235,7 @@ class Lead(UUIDPrimaryKeyMixin, OrgScopedMixin, TimestampMixin, Base):
             postgresql_ops={"company_name": "trgm.gin_trgm_ops"},
         ),
         # Equality and anchored prefix search that needs no extension:
-        # "company_name LIKE 'example%'" is served by this index alone, while
+        # "company_name LIKE 'example%'" is served by the index alone, while
         # the trigram index above answers the infix pattern.
         Index(
             "ix_crm_lead_company_name_prefix",

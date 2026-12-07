@@ -29,6 +29,7 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
+import sqlalchemy
 from sqlalchemy import create_engine, make_url, text
 from sqlalchemy.pool import NullPool
 from sqlalchemy.engine import Engine
@@ -38,28 +39,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 from crm.migrations.helpers import TRGM_INDEX_SKIP_ENV_VAR  # noqa: E402
 
-
-def _ensure_like_operator(conn) -> str:
-    """Make sure a text LIKE operator exists and return it in DDL syntax.
-
-    A stock server already ships ``%(text,text)``.  An installation built
-    without contrib may drop it, since nothing but pg_trgm references it; in
-    that case an equivalent operator over the built-in ``textlike`` function is
-    created, because the stand-in operator class below needs one operator to
-    load.  This is test scaffolding: it only runs when the switch is about to
-    be set, and it never shadows a built-in operator (``CREATE OPERATOR`` only
-    runs after a lookup proved that none exists).
-    """
-
-    if conn.execute(text("SELECT to_regoperator('%(text,text)') IS NOT NULL")).scalar():
-        return "%(text,text)"
-    conn.execute(
-        text(
-            "CREATE OPERATOR public.%(LEFTARG=text, RIGHTARG=text,"
-            " FUNCTION=pg_catalog.textlike)",
-        )
-    )
-    return "public.%(text,text)"
 
 #: Minimal crm_interaction table as produced by the later CRM ticket
 #: (the interaction ticket owns every column below).  This is the stub the
@@ -79,8 +58,6 @@ CREATE TABLE crm_interaction (
     summary text
 );
 """
-
-
 
 
 def _admin_url(url: str) -> str:
@@ -125,8 +102,18 @@ def _create_database(admin_url: str) -> tuple[str, str]:
     name = "crm2772_t_" + uuid.uuid4().hex[:12]
     with psycopg.connect(_conninfo(admin_url, "postgres"), autocommit=True) as conn:
         conn.execute(f'CREATE DATABASE "{name}"')
-    url = make_url(admin_url).set(database=name)
-    return name, url.render_as_string(hide_password=False)
+    return name, _url_for_database(admin_url, name)
+
+
+def _url_for_database(template_url: str, name: str) -> str:
+    """Connection URL of ``name`` on the server of ``template_url``.
+
+    The driver is kept: ``postgresql+psycopg://`` addresses the same server as
+    ``postgresql://`` but is the URL the project itself runs on.
+    """
+
+    parsed = make_url(template_url).set(database=name)
+    return parsed.render_as_string(hide_password=False)
 
 
 def _drop_database(admin_url: str, name: str) -> None:
@@ -147,12 +134,40 @@ def pg_base() -> Iterator[str]:
     yield url
 
 
+def _psycopg_url(url: str) -> str:
+    """The same URL without the SQLAlchemy driver suffix, for psycopg."""
+
+    parsed = make_url(url)
+    return parsed.set(drivername=parsed.get_backend_name()).render_as_string(
+        hide_password=False
+    )
+
+
+def _reset_schema(url: str) -> None:
+    """Empty the public schema of exactly this database.
+
+    The hard-requirement case lets an upgrade fail on purpose; on a
+    server without contrib the switch cases run an upgrade with the two
+    company-name indexes pinned off.  Whatever such a run created before
+    it stopped has to be gone before the next case, so every case starts
+    from the same schema.  A dedicated autocommit connection is used: a
+    schema drop inside the test transaction would be visible only there.
+    """
+
+    with psycopg.connect(
+        _psycopg_url(url), autocommit=True
+    ) as conn:
+        conn.execute('DROP SCHEMA IF EXISTS public CASCADE')
+        conn.execute('CREATE SCHEMA public')
+
+
 @pytest.fixture()
 def db_url(pg_base: str) -> Iterator[str]:
     """Fresh empty database for one test."""
 
     admin = _admin_url(pg_base)
     name, url = _create_database(admin)
+    _reset_schema(url)
     try:
         yield url
     finally:
@@ -179,21 +194,38 @@ def _alembic(cfg: Config, target: str, action: str) -> None:
     getattr(command, action)(cfg, target)
 
 
-#: A pure-SQL stand-in for pg_trgm, used *only* when the server under test
-#: does not ship contrib.  It lets the round-trip cases (schema, constraints,
-#: zero drift, the interaction FK) run on such a server while the company-name
-#: index statements are pinned off -- the two-state tests assert both that the
-#: indexes are absent when the switch is set and that the upgrade stops with
-#: nothing left behind when the extension is genuinely missing.  It never
-#: reaches a server that has the real extension: require_pg_trgm() installs the
-#: real one first, and ``CREATE EXTENSION IF NOT EXISTS`` is then a no-op.
-PG_TRGM_TEST_STANDIN_SQL = [
-    "CREATE SCHEMA IF NOT EXISTS trgm",
-    "CREATE OR REPLACE FUNCTION trgm.pg_trgm_test_standin_hash(text)"
-    " RETURNS int LANGUAGE sql IMMUTABLE STRICT AS 'SELECT hashtext($1)'",
-    "CREATE OPERATOR CLASS trgm.gin_trgm_ops FOR TYPE text USING gin AS"
-    " OPERATOR 1 <like_operator>, FUNCTION 1 trgm.pg_trgm_test_standin_hash(text)",
-]
+def _has_pg_trgm(conn) -> bool:
+    """True when the server can install the trigram extension."""
+
+    return bool(
+        conn.execute(
+            text("SELECT count(*) FROM pg_available_extensions WHERE name = 'pg_trgm'")
+        ).scalar()
+    )
+
+
+# Tests that need a server without contrib at all (the hard-requirement case)
+# ask for this explicitly: monkeypatching the probe alone no longer hides the
+# extension, because the environment switch keeps them on such a server.
+
+
+@pytest.fixture()
+def trigram_switch_cleared() -> Iterator[None]:
+    """Fail the case when it leaks a switch value, and restore it afterwards."""
+
+    previous = os.environ.get(TRGM_INDEX_SKIP_ENV_VAR)
+    yield
+    leaked = os.environ.get(TRGM_INDEX_SKIP_ENV_VAR)
+    if previous is None:
+        os.environ.pop(TRGM_INDEX_SKIP_ENV_VAR, None)
+    else:
+        os.environ[TRGM_INDEX_SKIP_ENV_VAR] = previous
+    assert leaked == previous, (
+        f"{TRGM_INDEX_SKIP_ENV_VAR} was left behind by the case"
+    )
+
+
+
 
 @pytest.fixture()
 def migrated(engine: Engine, alembic_cfg: Config) -> Iterator[Engine]:
@@ -203,19 +235,19 @@ def migrated(engine: Engine, alembic_cfg: Config) -> Iterator[Engine]:
     later CRM ticket; the FK then has to be attached by revision 0002, which
     is exactly the order a production install goes through.
     """
-
     with engine.begin() as conn:
-        has_contrib = conn.execute(
-            text("SELECT count(*) FROM pg_available_extensions WHERE name = 'pg_trgm'")
-        ).scalar()
-        if not has_contrib:
-            # Server without contrib: pin the trigram index off for this test
-            # only, and give the migration a loadable stand-in operator class
-            # so every other DDL statement is the one production runs.
-            os.environ[TRGM_INDEX_SKIP_ENV_VAR] = "1"
-            for statement in PG_TRGM_TEST_STANDIN_SQL:
-                rendered = statement.replace("<like_operator>", _ensure_like_operator(conn))
-                conn.execute(text(rendered))
+        has_contrib = _has_pg_trgm(conn)
+    # The switch is process wide (the migration reads it through os.environ), so
+    # it is recorded here, put back for the test body and cleared again in the
+    # teardown below: cases that assert the unswitched behaviour never inherit
+    # a leftover value, whatever order the suite runs in.
+    previous = os.environ.get(TRGM_INDEX_SKIP_ENV_VAR)
+    if not has_contrib:
+        # Server without contrib: pin the two company-name index statements
+        # off for this test, so every other DDL statement is the one
+        # production runs.  The indexes are not created at all -- nothing
+        # stands in for them, and the two-state cases assert exactly that.
+        os.environ[TRGM_INDEX_SKIP_ENV_VAR] = "1"
     try:
         command.upgrade(alembic_cfg, "head")
         command.downgrade(alembic_cfg, "base")
@@ -224,7 +256,15 @@ def migrated(engine: Engine, alembic_cfg: Config) -> Iterator[Engine]:
         command.upgrade(alembic_cfg, "head")
         yield engine
     finally:
-        os.environ.pop(TRGM_INDEX_SKIP_ENV_VAR, None)
+        # Restore exactly what the case was handed: a server without contrib
+        # keeps its pin, every other case gets the ambient value back.
+        if previous is None:
+            os.environ.pop(TRGM_INDEX_SKIP_ENV_VAR, None)
+        else:
+            os.environ[TRGM_INDEX_SKIP_ENV_VAR] = previous
+
+
+
 
 @pytest.fixture()
 def session(migrated: Engine) -> Iterator[Session]:

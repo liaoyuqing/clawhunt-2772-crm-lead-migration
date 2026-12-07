@@ -1,0 +1,17 @@
+﻿[REJECTED] status=assigned without an owner
+           SQLSTATE=23514 constraint=ck_crm_lead_owner_required
+           message=new row for relation "crm_lead" violates check constraint "ck_crm_lead_owner_required"
+[REJECTED] initial_score = -1
+           SQLSTATE=23514 constraint=ck_crm_lead_initial_score_range
+           message=new row for relation "crm_lead" violates check constraint "ck_crm_lead_initial_score_range"
+[REJECTED] initial_score = 101
+           SQLSTATE=23514 constraint=ck_crm_lead_initial_score_range
+           message=new row for relation "crm_lead" violates check constraint "ck_crm_lead_initial_score_range"
+[REJECTED] status=contacting without an owner
+           SQLSTATE=23514 constraint=ck_crm_lead_owner_required
+           message=new row for relation "crm_lead" violates check constraint "ck_crm_lead_owner_required"
+[REJECTED] update sets initial_score = 101 on a legal row
+           SQLSTATE=23514 constraint=ck_crm_lead_initial_score_range
+           message=new row for relation "crm_lead" violates check constraint "ck_crm_lead_initial_score_range"
+[ACCEPTED] assigned with an owner, initial_score 0 and 100
+rows in crm_lead after the 5 rejected inserts and the 3 legal ones: 3

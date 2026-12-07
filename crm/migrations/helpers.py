@@ -19,14 +19,24 @@ PG_TRGM_MISSING = (
     "silently replaced by a weaker index."
 )
 
-#: Environment switch that lets a test run on a server without contrib skip
-#: the (deliberately mandatory) trigram index.  Off unless set to "1".
-TRGM_INDEX_SKIP_ENV_VAR = "CRM_LEAD_TEST_SKIP_TRGM_INDEX"
-
 #: Name of the FK that links crm_interaction.lead_id to crm_lead.id.
 INTERACTION_LEAD_FK = "fk_crm_interaction_lead_id_crm_lead"
 #: Comment written on crm_interaction.lead_id by this migration.
 LEAD_ID_COMMENT = "CRM lead this interaction belongs to (see crm_lead)"
+
+
+#: Opt-out used *only* by the test suite of a server without contrib.  It
+#: pins the two company-name index statements off so the rest of the DDL can
+#: still be exercised on such a server; unset, empty, "0", "true" and every
+#: other value keep the default (indexes created), only the literal "1"
+#: disables them.
+TRGM_INDEX_SKIP_ENV_VAR = "CRM_LEAD_TEST_SKIP_TRGM_INDEX"
+
+
+def trgm_index_disabled() -> bool:
+    """True only when the environment holds the literal value ``"1"``."""
+
+    return os.environ.get(TRGM_INDEX_SKIP_ENV_VAR) == "1"
 
 
 def extension_available(name: str) -> bool:
@@ -48,17 +58,28 @@ def require_pg_trgm() -> None:
     of the contract, so a server that cannot provide the extension fails the
     upgrade with an actionable message instead of quietly creating a weaker
     index under the same name.
+
+    The test-only switch (``CRM_LEAD_TEST_SKIP_TRGM_INDEX``, never set in CI or
+    production) skips the install and the two index statements on a server that
+    has no contrib package, so the rest of the DDL can still be exercised; every
+    case that turns the switch on asserts the two indexes are absent.  Without
+    the switch the upgrade stops here, before the table is created, and leaves
+    nothing behind.
     """
 
     if not extension_available("pg_trgm"):
-        # The test-only switch never disables the requirement by itself: it
-        # turns the trigram index off *and* says that the caller has installed
-        # its own (clearly named) stand-in operator class, so a server without
-        # contrib can still be checked for everything else.  No deployment sets
-        # it, and the suite asserts that it is not set by default.
-        if not trgm_index_disabled():
-            raise RuntimeError(PG_TRGM_MISSING)
-        return
+        if trgm_index_disabled():
+            # Test-only path (never set in CI or production): the server has no
+            # contrib package, so neither the extension nor the two index
+            # statements that need it are created.  The callers that turn the
+            # switch on assert the indexes are absent afterwards.
+            return
+        # The switch never relaxes the requirement: the project ships the
+        # trigram index with the migration, and the test suite of a server
+        # without contrib pins off only the two *index statements* through
+        # the environment.  A production run therefore stops here, before
+        # the table is created, and leaves no half-built schema behind.
+        raise RuntimeError(PG_TRGM_MISSING)
     conn = op.get_bind()
     conn.exec_driver_sql(f"CREATE SCHEMA IF NOT EXISTS {PG_TRGM_SCHEMA}")
     conn.exec_driver_sql(
@@ -66,28 +87,6 @@ def require_pg_trgm() -> None:
     )
     trgm_opclass()  # raises when the extension landed without its operator class
 
-
-def trgm_index_disabled() -> bool:
-    """True only for a test run that pins the trigram index off.
-
-    The trigram GIN index needs ``pg_trgm``; a PostgreSQL build without the
-    contrib package cannot provide it, and the upgrade deliberately stops
-    instead of building a weaker index.  The round-trip suite still has to be
-    runnable on such a server, so it may switch the *single* trigram index
-    statement off through this switch.
-
-    * The switch is read from the environment **on every call**, nothing is
-      cached, and its default is off: an unset, empty or any other value
-      means the index is created.
-    * Only the trigram index is affected: the extension requirement, the
-      other three composite indexes, ``ix_crm_lead_company_name_prefix``,
-      the foreign key and the downgrade path are untouched.
-    * A deployment never sets it; the README states this and the test suite
-      asserts that the unset default creates the index whenever the server
-      ships the extension.
-    """
-
-    return os.environ.get(TRGM_INDEX_SKIP_ENV_VAR, "").strip() == "1"
 
 def trgm_opclass() -> str:
     """``gin_trgm_ops`` resolved through the current search_path."""

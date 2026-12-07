@@ -159,13 +159,31 @@ CI（`.github/workflows/ci.yml`）在 PostgreSQL 16 服务容器上先装
 `CRM_LEAD_TEST_SKIP_TRGM_INDEX=1`，迁移随即跳过两条企业名索引的 DDL，其余一字不改。
 
 * 开关**默认关闭**：未设置、空串、`0`、`true` 都不会触发；只有值恰为 `1` 才生效；
-* CI 不设、部署不设，正文与测试都断言了这两点（`test_only_the_literal_one_disables_...`）；
-* 开关只影响「建索引」这一步，**不影响** `require_pg_trgm()` 的硬性要求：真缺扩展且没设
-  开关时，`upgrade head` 直接失败，并断言库里没有留下半成品（无 `crm_lead`、无 `alembic_version` 行）；
+* 开关是进程级环境变量：`migrated` fixture 记下进入时的值、用例结束时按记录恢复（不是简单删除），
+  另有显式的泄漏断言 `trigram_switch_cleared`——用例前后取值必须一致，任何用例把开关留在进程里
+  都会直接失败，因此用例顺序不会让「未设开关时必须失败」那条用例受污染；
+* CI 与部署都不设这个开关；只有测试用例会临时设置，并由 `test_only_the_literal_one_disables_the_trigram_index` 钉死「只有字面量 `1` 生效」；
+* 开关只由测试套件在「服务器确实没有 `pg_trgm`」时自行打开；生产与 CI 从不设置，未设置时
+  `require_pg_trgm()` 保持硬性要求：服务器缺扩展就在建表之前报错退出，库里不会留下半成品
+  （无 `crm_lead`、无 `alembic_version` 行）；
 * 开关打开时，`alembic check` 的比对会跳过这两个索引名（两边都跳过），二者缺失**不会**
   被当成漂移，其余 schema 的漂移照常能查出来；
-* 开关打开时建出的 GIN 索引由测试专用的同名占位操作符类承载，只存在于那个临时库，
-  站点上由 `pg_indexes` 断言这两个索引不存在。
+* 开关打开时这两条企业名索引**根本不创建**（没有同名 B-tree、也没有替身操作符类顶替），
+  测试在那种库里直接用 `pg_indexes` 断言它们不存在，所以开关不可能把「弱索引」伪装成通过。
+
+### AC1 的两态证据（有无 contrib 各一）
+
+交付证据来自两台不同的 PostgreSQL 16 实例，必须分开读：一台**不带 contrib**
+（`docs/evidence/pg16-extensions.txt` 是那台机器的 `pg_available_extensions` 原始清单，
+只有 `plpgsql` 与 `vector`），一台**带 contrib**（扩展目录里有 `pg_trgm` 1.6）：
+
+| 范围 | 在哪验证 | 结论 |
+| --- | --- | --- |
+| `upgrade head` → `downgrade -1` → `upgrade head` → `alembic check` | 本机 PostgreSQL 16，**开关打开、两条企业名索引不创建** | 全部成功，`alembic check` 输出 `No new upgrade operations detected.`；字段、10 个 CHECK、自引用外键、三个组合索引、`crm_interaction` 外键逐项断言 |
+| 缺扩展时 `upgrade head` 的行为 | 本机 PostgreSQL 16 实跑，另有 pytest 用例 `test_upgrade_stops_without_pg_trgm_and_leaves_nothing_behind`（用例自己把开关关掉再跑） | 报错退出、库里不留任何表（无 `crm_lead`、无 `alembic_version` 行） |
+| 真 GIN 三元组索引 + `text_pattern_ops` 前缀索引 | PostgreSQL 16 带 contrib（扩展目录用 `pg_available_extensions` 确认有 `pg_trgm` 1.6），交付时实跑；落盘原文 `docs/evidence/pg16-with-contrib-roundtrip.txt` 与 `docs/evidence/pg16-with-contrib-check-injection.txt` | `pg_indexes` 显示 `USING gin (company_name trgm.gin_trgm_ops)` 与 `USING btree (company_name text_pattern_ops)`（不是 B 树顶替），`downgrade -1` 后两条索引消失、再升级回来，`alembic check` 输出 `No new upgrade operations detected.`；`pytest` 42 例全绿，其中 `test_trigram_indexes_are_real_not_a_weaker_stand_in` 断言索引方法为 `gin` 且定义里含 `gin_trgm_ops`；CHECK 反例在该库上同样被 `23514` 拒绝 |
+
+换句话说：两态证据是分开录制的。不带 contrib 的实例证明「缺扩展时升级报错、不留半成品」以及「其余全部 DDL 往返零漂移」；带 contrib 的实例证明「升级真的建出 GIN 三元组索引与前缀索引，`downgrade -1` 后消失、再升级回来」。两条路径都在 PostgreSQL 16 上实跑过。以下其余内容描述的是不带 contrib 那一态。
 
 ## 九、测试
 
@@ -180,10 +198,11 @@ python -m pytest tests
 * 断言直接读 `pg_constraint`：校验 SQLSTATE 为 `23514` 且 `diag.constraint_name`
   是对应约束名，因此「被拒绝」必须是**这条约束**拒绝的。
 
-本机 PostgreSQL 16 实跑结果见交付正文：约束用例 26 例、迁移用例 15 例，共 41 例全部通过。
-服务器带 contrib 时，`test_composite_and_text_indexes_exist` 与
-`test_trigram_index_switch_is_checked` 会断言 GIN 三元组索引与 `text_pattern_ops` 索引
-真实存在；不带 contrib 时这两个用例断言它们被开关显式跳过、且没有被同名 B-tree 冒充。
+PostgreSQL 16 实跑结果见交付正文：约束用例 26 例、迁移用例 16 例，共 42 例全部通过（带 contrib，真 GIN 索引在库）。
+服务器带 contrib 时，`test_trigram_indexes_are_real_not_a_weaker_stand_in` 与
+`test_composite_and_text_indexes_exist` 断言 GIN 三元组索引与 `text_pattern_ops` 索引
+真实存在（前者在服务器不带 contrib 时自动跳过）；不带 contrib 时
+`test_trigram_index_switch_is_checked` 断言它们被开关显式跳过、且没有被同名 B-tree 冒充。
 
 ### 反向验证（CHECK 真的在拦）
 

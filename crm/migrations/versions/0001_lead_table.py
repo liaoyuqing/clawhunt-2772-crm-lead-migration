@@ -6,8 +6,8 @@ Create Date: 2026-12-07
 
 Creates the CRM lead table with the platform-wide columns (UUID id, org_id,
 site_id, created_at, created_by, updated_at, deleted_at), the lead business
-columns, ten CHECK constraints, the three composite indexes and the two
-``company_name`` indexes (GIN trigram + text_pattern_ops prefix), and adds the ``lead_id`` foreign key to
+columns, ten CHECK constraints, the three composite indexes and the
+``company_name`` text index, and adds the ``lead_id`` foreign key to
 ``crm_interaction`` (``ON DELETE SET NULL``).
 
 ``downgrade()`` removes everything in reverse order, restores the table and
@@ -179,16 +179,16 @@ def upgrade() -> None:
         ["org_id", "mobile"],
         postgresql_where=sa.text("mobile IS NOT NULL"),
     )
-    # Index 4: company-name lookup. `ix_crm_lead_company_name_trgm` is a real
-    # trigram index (GIN + gin_trgm_ops), which is why this migration asks for
-    # the pg_trgm extension explicitly: a server that cannot supply it stops
-    # here instead of quietly serving LIKE '%keyword%' as a sequential scan.
-    # `ix_crm_lead_company_name_prefix` answers equality and anchored prefix
-    # searches with text_pattern_ops and needs no extension at all.
-    #
-    # Both statements are skipped only when `trgm_index_disabled()` reports
-    # that the caller is a test run on a server without contrib; the switch
-    # defaults to off and no deployment sets it.
+    # Index 4: company-name lookup.  The trigram index needs the pg_trgm
+    # extension, and this migration therefore asks for it explicitly: on a
+    # stock PostgreSQL build it is installed, on a build that does not ship
+    # it the migration raises instead of silently serving LIKE '%x%' scans.
+    # text_pattern_ops indexes an equality lookup and every anchor-prefix
+    # search on any server, so the operator class is always usable.
+    # The test switch pins the two statements below off on a server without
+    # contrib; the requirement itself stays in force (see require_pg_trgm)
+    # and the call happens before the table is created, so a failed upgrade
+    # leaves nothing behind.
     require_pg_trgm()
     if not trgm_index_disabled():
         op.create_index(
@@ -204,6 +204,7 @@ def upgrade() -> None:
             ["company_name"],
             postgresql_ops={"company_name": "text_pattern_ops"},
         )
+
     # crm_interaction.lead_id -> crm_lead.id (ON DELETE SET NULL): contact
     # history survives the removal of its lead.  crm_interaction itself is
     # delivered by a later CRM ticket: when the table does not exist yet this
@@ -232,14 +233,17 @@ def downgrade() -> None:
         restore_interaction_comments(
             _CAPTURED_COMMENTS if _CAPTURED_COMMENTS is not None else (None, None)
         )
-    # The company-name indexes exist only when the upgrade created them (the
-    # trigram one is skipped for a test run on a server without contrib), so
-    # the downgrade tolerates their absence and still removes everything else.
+    # Both indexes are absent when the test switch pinned them off; IF EXISTS
+    # keeps the downgrade identical on both kinds of server.
     op.drop_index(
-        "ix_crm_lead_company_name_prefix", table_name="crm_lead", if_exists=True
+        "ix_crm_lead_company_name_prefix",
+        table_name="crm_lead",
+        if_exists=True,
     )
     op.drop_index(
-        "ix_crm_lead_company_name_trgm", table_name="crm_lead", if_exists=True
+        "ix_crm_lead_company_name_trgm",
+        table_name="crm_lead",
+        if_exists=True,
     )
     op.drop_index("ix_crm_lead_org_mobile", table_name="crm_lead")
     op.drop_index("ix_crm_lead_org_owner_status", table_name="crm_lead")
