@@ -1,0 +1,6 @@
+$ python -m pytest tests -q  (TEST_DATABASE_URL=<native instance>, switch unset)
+......................................s...                               [100%]
+-------- generated xml file: E:\AI接单\tools\_tmp\junit-native-final.xml --------
+41 passed, 1 skipped in 259.64s (0:04:19)
+
+EXIT=0

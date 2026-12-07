@@ -199,10 +199,14 @@ python -m pytest tests
   是对应约束名，因此「被拒绝」必须是**这条约束**拒绝的。
 
 PostgreSQL 16 实跑结果见交付正文：约束用例 26 例、迁移用例 16 例，共 42 例全部通过（带 contrib，真 GIN 索引在库）。
+原始输出在 `docs/evidence/pg16-with-contrib-pytest.txt`（`42 passed in 20.44s`，`EXIT=0`），
+同一轮次的 junit 报告是 `docs/evidence/junit-contrib-final.xml`（`tests=42 failures=0 errors=0 skipped=0`）。
 服务器带 contrib 时，`test_trigram_indexes_are_real_not_a_weaker_stand_in` 与
 `test_composite_and_text_indexes_exist` 断言 GIN 三元组索引与 `text_pattern_ops` 索引
 真实存在（前者在服务器不带 contrib 时自动跳过）；不带 contrib 时
 `test_trigram_index_switch_is_checked` 断言它们被开关显式跳过、且没有被同名 B-tree 冒充。
+不带 contrib 那一态的原始输出在 `docs/evidence/pg16-without-contrib-pytest.txt`
+（`41 passed, 1 skipped in 259.64s`，`EXIT=0`，junit `docs/evidence/junit-without-contrib-final.xml`）。
 
 ### 反向验证（CHECK 真的在拦）
 
