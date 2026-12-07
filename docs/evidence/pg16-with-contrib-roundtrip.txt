@@ -1,29 +1,60 @@
-=== step: psql: DROP DATABASE IF EXISTS trgm_check WITH (FORCE) ; CREATE DATABASE trgm_check ===
-$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm_check -c 'DROP DATABASE IF EXISTS trgm_check WITH (FORCE)' -c 'CREATE DATABASE trgm_check'
-
---- stderr ---
-ERROR:  cannot drop the currently open database
-ERROR:  database "trgm_check" already exists
-EXIT=1
-
-=== step: alembic upgrade head ===
-$ python -m alembic upgrade head
-SPAWN_ERROR=spawnSync powershell ETIMEDOUT
-EXIT=null
-
-=== step: psql: SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'crm_lead' ORDER BY indexname ===
-$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm_check -c 'SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'crm_lead' ORDER BY indexname'
- indexname | indexdef 
------------+----------
-(0 rows)
+=== step: reset the database ===
+$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d postgres -c 'DROP DATABASE IF EXISTS trgm_check WITH (FORCE)' -c 'CREATE DATABASE trgm_check'
+DROP DATABASE
+CREATE DATABASE
 EXIT=0
 
-=== step: alembic downgrade -1 ===
-$ python -m alembic downgrade -1
-SPAWN_ERROR=spawnSync powershell ETIMEDOUT
-EXIT=null
+=== step: create the later crm_interaction table (owned by the interaction ticket) ===
+$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm_check -c 'CREATE TABLE crm_interaction (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), org_id uuid NOT NULL, lead_id uuid, channel varchar(20) NOT NULL, occurred_at timestamptz NOT NULL DEFAULT now(), summary text)'
+CREATE TABLE
+EXIT=0
 
-=== step: psql: SELECT indexname FROM pg_indexes WHERE tablename = 'crm_lead' ORDER BY indexname ===
+=== step: alembic upgrade head again (attaches the FK to the new table) ===
+$ DATABASE_URL=<trgm_check> -m alembic upgrade head
+EXIT=0
+
+=== step: crm_interaction foreign keys after upgrade head again ===
+$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm_check -c 'SELECT conname, pg_get_constraintdef(oid), confdeltype FROM pg_constraint WHERE conrelid = 'crm_interaction'::regclass AND contype = 'f''
+               conname               |                       pg_get_constraintdef                       | confdeltype 
+-------------------------------------+------------------------------------------------------------------+-------------
+ fk_crm_interaction_lead_id_crm_lead | FOREIGN KEY (lead_id) REFERENCES crm_lead(id) ON DELETE SET NULL | n
+(1 row)
+EXIT=0
+
+=== step: pg_indexes after upgrade ===
+$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm_check -c 'SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'crm_lead' ORDER BY indexname'
+            indexname            |                                                               indexdef                                                               
+---------------------------------+--------------------------------------------------------------------------------------------------------------------------------------
+ ix_crm_lead_company_name_prefix | CREATE INDEX ix_crm_lead_company_name_prefix ON public.crm_lead USING btree (company_name text_pattern_ops)
+ ix_crm_lead_company_name_trgm   | CREATE INDEX ix_crm_lead_company_name_trgm ON public.crm_lead USING gin (company_name trgm.gin_trgm_ops)
+ ix_crm_lead_org_mobile          | CREATE INDEX ix_crm_lead_org_mobile ON public.crm_lead USING btree (org_id, mobile) WHERE (mobile IS NOT NULL)
+ ix_crm_lead_org_owner_status    | CREATE INDEX ix_crm_lead_org_owner_status ON public.crm_lead USING btree (org_id, owner_user_id, status)
+ ix_crm_lead_org_status_due      | CREATE INDEX ix_crm_lead_org_status_due ON public.crm_lead USING btree (org_id, status, follow_up_due_at) WHERE (deleted_at IS NULL)
+ pk_crm_lead                     | CREATE UNIQUE INDEX pk_crm_lead ON public.crm_lead USING btree (id)
+(6 rows)
+EXIT=0
+
+=== step: alembic downgrade -1 (drops the attached FK) ===
+$ DATABASE_URL=<trgm_check> -m alembic downgrade -1
+EXIT=0
+
+=== step: crm_interaction foreign keys after downgrade -1 ===
+$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm_check -c 'SELECT count(*) AS fk_count FROM pg_constraint WHERE conrelid = 'crm_interaction'::regclass AND contype = 'f''
+ fk_count 
+----------
+        0
+(1 row)
+EXIT=0
+
+=== step: crm_lead table survives the downgrade -1 ===
+$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm_check -c 'SELECT to_regclass('public.crm_lead') AS lead_table, to_regclass('public.crm_interaction') AS interaction_table'
+ lead_table | interaction_table 
+------------+-------------------
+ crm_lead   | crm_interaction
+(1 row)
+EXIT=0
+
+=== step: pg_indexes after downgrade -1 ===
 $ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm_check -c 'SELECT indexname FROM pg_indexes WHERE tablename = 'crm_lead' ORDER BY indexname'
             indexname            
 ---------------------------------
@@ -37,22 +68,21 @@ $ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm
 EXIT=0
 
 === step: alembic upgrade head again ===
-$ python -m alembic upgrade head
-SPAWN_ERROR=spawnSync powershell ETIMEDOUT
-EXIT=null
+$ DATABASE_URL=<trgm_check> -m alembic upgrade head
+EXIT=0
 
 === step: alembic check ===
-$ python -m alembic check
-SPAWN_ERROR=spawnSync powershell ETIMEDOUT
-EXIT=null
+$ DATABASE_URL=<trgm_check> -m alembic check
+No new upgrade operations detected.
+EXIT=0
 
 === step: alembic current ===
-$ python -m alembic current
-SPAWN_ERROR=spawnSync powershell ETIMEDOUT
-EXIT=null
+$ DATABASE_URL=<trgm_check> -m alembic current
+0002_interaction_lead_fk (head)
+EXIT=0
 
-=== step: psql: SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'crm_lead' ORDER BY indexname ; SELECT count(*) FROM pg_constraint WHERE conrelid = 'crm_lead'::regclass AND contype = 'c' ; SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'crm_interaction'::regclass AND contype = 'f' ===
-$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm_check -c 'SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'crm_lead' ORDER BY indexname' -c 'SELECT count(*) FROM pg_constraint WHERE conrelid = 'crm_lead'::regclass AND contype = 'c'' -c 'SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'crm_interaction'::regclass AND contype = 'f''
+=== step: pg_indexes final ===
+$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm_check -c 'SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'crm_lead' ORDER BY indexname'
             indexname            |                                                               indexdef                                                               
 ---------------------------------+--------------------------------------------------------------------------------------------------------------------------------------
  ix_crm_lead_company_name_prefix | CREATE INDEX ix_crm_lead_company_name_prefix ON public.crm_lead USING btree (company_name text_pattern_ops)
@@ -62,12 +92,20 @@ $ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm
  ix_crm_lead_org_status_due      | CREATE INDEX ix_crm_lead_org_status_due ON public.crm_lead USING btree (org_id, status, follow_up_due_at) WHERE (deleted_at IS NULL)
  pk_crm_lead                     | CREATE UNIQUE INDEX pk_crm_lead ON public.crm_lead USING btree (id)
 (6 rows)
+EXIT=0
 
- count 
--------
-    10
-(1 row)
+=== step: check constraint count ===
+$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm_check -c 'SELECT contype, count(*) FROM pg_constraint WHERE conrelid = 'crm_lead'::regclass GROUP BY contype ORDER BY contype'
+ contype | count 
+---------+-------
+ c       |    10
+ f       |     1
+ p       |     1
+(3 rows)
+EXIT=0
 
+=== step: crm_interaction foreign keys ===
+$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm_check -c 'SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'crm_interaction'::regclass AND contype = 'f''
                conname               |                       pg_get_constraintdef                       
 -------------------------------------+------------------------------------------------------------------
  fk_crm_interaction_lead_id_crm_lead | FOREIGN KEY (lead_id) REFERENCES crm_lead(id) ON DELETE SET NULL
