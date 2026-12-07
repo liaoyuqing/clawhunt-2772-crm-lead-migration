@@ -14,6 +14,10 @@ stays clean.
 
 ``downgrade()`` drops the constraint and the column comment it manages, so a
 downgrade of this head followed by ``alembic check`` reports no drift.
+
+The constraint is dropped with ``DROP CONSTRAINT IF EXISTS`` and created only
+after a ``pg_constraint`` lookup, so both directions can run against a table
+whose shape another ticket is still free to change.
 """
 
 from __future__ import annotations

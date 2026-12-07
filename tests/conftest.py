@@ -10,6 +10,11 @@ head``), a ``crm_interaction`` table is created by a *simulated* later
 CRM ticket, and ``upgrade head`` runs a second time so the cases that need
 ``crm_interaction.lead_id`` see exactly the database a production install
 has.
+
+``crm_interaction`` belongs to another ticket; ``CRM_INTERACTION_DDL`` below is
+the stand-in for it.  On a database where that ticket has not landed yet the
+table is simply absent after ``upgrade head``, which is the state revisions
+0001 and 0002 have to tolerate.
 """
 
 from __future__ import annotations
@@ -32,7 +37,8 @@ from sqlalchemy.orm import Session, sessionmaker
 ROOT = Path(__file__).resolve().parents[1]
 
 #: Minimal crm_interaction table as produced by the later CRM ticket
-#: (the interaction ticket owns every column below).
+#: (the interaction ticket owns every column below).  This is the stub the
+#: integration note asks for: only lead_id is touched by this project.
 CRM_INTERACTION_DDL = """
 CREATE TABLE crm_interaction (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
