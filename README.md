@@ -108,7 +108,8 @@ CHECK，也用于 ORM 侧的 `Lead.owner_required_violations()` 守卫，两边�
 | `ix_crm_lead_org_status_due` | `(org_id, status, follow_up_due_at)`，部分索引 `WHERE deleted_at IS NULL` | 本租户「我的待跟进 / 逾期」列表 |
 | `ix_crm_lead_org_owner_status` | `(org_id, owner_user_id, status)` | 销售员工作量与看板 |
 | `ix_crm_lead_org_mobile` | `(org_id, mobile)`，部分索引 `WHERE mobile IS NOT NULL` | 同租户按手机号去重 |
-| `ix_crm_lead_company_name_trgm` | `company_name` | 企业名模糊检索：有 `pg_trgm` 时建 `GIN (company_name gin_trgm_ops)`，否则建同名 B-tree 兜底 |
+| `ix_crm_lead_company_name_trgm` | `company_name` | 企业名模糊检索：`GIN (company_name gin_trgm_ops)`，由迁移安装的 `pg_trgm` 提供 |
+| `ix_crm_lead_company_name_prefix` | `company_name`（`text_pattern_ops`） | 企业名等值与前缀检索，不依赖任何扩展 |
 
 四元组索引都带 `org_id` 前导列，跨租户查询不会命中。
 
@@ -141,8 +142,11 @@ python -m alembic check               # 输出 No new upgrade operations detecte
 连接串只从环境变量 `DATABASE_URL` 读取，仓库内任何文件都不含口令；
 `.env.example` 只有注释与空值。若 `psycopg` 连接串里含特殊字符，按 URL 规则转义（`#` 写成 `%23`）。
 
-`pg_trgm` 不是必装扩展：有则建 GIN 三元组索引，没有则退化为同名 B-tree，
-安装过程不会因为缺扩展而失败。
+`pg_trgm` 是迁移的硬性前置：0001 会把它装进独立的 `trgm` schema（不放进 `public`，
+业务 SQL 的 `%` 运算符不会被偷偷改写），再建 GIN 三元组索引。服务器若是不带 contrib
+的精简构建，升级会直接报错并提示安装 contrib，**不会**悄悄建成弱索引——那样
+`LIKE '%关键字%'` 会退化成全表扫描而没人发现。`ix_crm_lead_company_name_prefix`
+则保证等值与 `'前缀%'` 检索在任何服务器上都走索引。
 
 ## 九、测试
 

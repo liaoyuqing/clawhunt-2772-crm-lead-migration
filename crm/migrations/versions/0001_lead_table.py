@@ -26,7 +26,7 @@ from sqlalchemy.dialects import postgresql
 from crm.migrations.helpers import (
     LEAD_ID_COMMENT,
     capture_interaction_comments,
-    ensure_pg_trgm,
+    require_pg_trgm,
     restore_interaction_comments,
     trgm_opclass,
 )
@@ -178,24 +178,26 @@ def upgrade() -> None:
         ["org_id", "mobile"],
         postgresql_where=sa.text("mobile IS NOT NULL"),
     )
-    # Index 4: fuzzy search on the raw company name.  pg_trgm -> GIN trigram
-    # index; server without pg_trgm -> B-tree index of the same name, so the
-    # migration never fails for a missing extension and `alembic check` sees
-    # the same index on every server.
-    if ensure_pg_trgm():
-        op.create_index(
-            "ix_crm_lead_company_name_trgm",
-            "crm_lead",
-            ["company_name"],
-            postgresql_using="gin",
-            postgresql_ops={"company_name": trgm_opclass()},
-        )
-    else:
-        op.create_index(
-            "ix_crm_lead_company_name_trgm",
-            "crm_lead",
-            ["company_name"],
-        )
+    # Index 4: company-name lookup.  The trigram index needs the pg_trgm
+    # extension, and this migration therefore asks for it explicitly: on a
+    # stock PostgreSQL build it is installed, on a build that does not ship
+    # it the migration raises instead of silently serving LIKE '%x%' scans.
+    # text_pattern_ops indexes an equality lookup and every anchor-prefix
+    # search on any server, so the operator class is always usable.
+    require_pg_trgm()
+    op.create_index(
+        "ix_crm_lead_company_name_trgm",
+        "crm_lead",
+        ["company_name"],
+        postgresql_using="gin",
+        postgresql_ops={"company_name": trgm_opclass()},
+    )
+    op.create_index(
+        "ix_crm_lead_company_name_prefix",
+        "crm_lead",
+        ["company_name"],
+        postgresql_ops={"company_name": "text_pattern_ops"},
+    )
 
     # crm_interaction.lead_id -> crm_lead.id (ON DELETE SET NULL): contact
     # history survives the removal of its lead.  crm_interaction itself is
@@ -225,6 +227,7 @@ def downgrade() -> None:
         restore_interaction_comments(
             _CAPTURED_COMMENTS if _CAPTURED_COMMENTS is not None else (None, None)
         )
+    op.drop_index("ix_crm_lead_company_name_prefix", table_name="crm_lead")
     op.drop_index("ix_crm_lead_company_name_trgm", table_name="crm_lead")
     op.drop_index("ix_crm_lead_org_mobile", table_name="crm_lead")
     op.drop_index("ix_crm_lead_org_owner_status", table_name="crm_lead")

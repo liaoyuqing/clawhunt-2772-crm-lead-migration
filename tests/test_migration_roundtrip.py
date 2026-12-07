@@ -52,6 +52,31 @@ def _lead_table_columns(engine: Engine) -> list[str]:
         )
 
 
+def test_company_name_prefix_search_uses_the_prefix_index(engine, migrated):
+    """The anchored prefix search is index-served, not a sequential scan."""
+
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO crm_lead (org_id, company_name) "
+                "SELECT gen_random_uuid(), 'prefix company ' || g "
+                "FROM generate_series(1, 500) AS g"
+            )
+        )
+        conn.execute(text("ANALYZE crm_lead"))
+        plan = " ".join(
+            row[0]
+            for row in conn.execute(
+                text(
+                    "EXPLAIN SELECT id FROM crm_lead "
+                    "WHERE company_name LIKE 'prefix company 7%'"
+                )
+            )
+        )
+    assert "ix_crm_lead_company_name_prefix" in plan
+    assert "Seq Scan" not in plan
+
+
 # ---------------------------------------------------------------------------
 # AC1
 # ---------------------------------------------------------------------------
@@ -204,8 +229,11 @@ def test_composite_and_text_indexes_exist(engine, migrated):
     assert idx["ix_crm_lead_org_mobile"]["method"] == "btree"
     assert "mobile IS NOT NULL" in idx["ix_crm_lead_org_mobile"]["definition"]
     text_index = idx["ix_crm_lead_company_name_trgm"]
-    assert text_index["method"] in {"gin", "btree"}
-    assert "company_name" in text_index["definition"]
+    assert text_index["method"] == "gin"
+    assert "gin_trgm_ops" in text_index["definition"]
+    prefix_index = idx["ix_crm_lead_company_name_prefix"]
+    assert prefix_index["method"] == "btree"
+    assert "text_pattern_ops" in prefix_index["definition"]
 
 
 def test_platform_columns_have_server_defaults(engine, migrated):
