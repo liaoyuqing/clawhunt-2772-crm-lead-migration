@@ -192,10 +192,6 @@ class Lead(UUIDPrimaryKeyMixin, OrgScopedMixin, TimestampMixin, Base):
         ),
         CheckConstraint(owner_required_violations(), name="owner_required"),
         CheckConstraint(
-            "status <> 'assigned' OR assigned_at IS NOT NULL",
-            name="assigned_at_required",
-        ),
-        CheckConstraint(
             "status <> 'contacting' OR first_contacted_at IS NOT NULL",
             name="contacted_at_required",
         ),

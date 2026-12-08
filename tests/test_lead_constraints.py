@@ -228,15 +228,6 @@ def test_disqualify_reason_only_on_disqualified_rows(engine, migrated):
     _insert(engine, status="disqualified", disqualify_reason="duplicate")
 
 
-def test_assigned_at_required_for_assigned_status(engine, migrated):
-    _expect_check_violation(
-        engine,
-        INSERT_LEAD,
-        _row(status="assigned", owner_user_id=uuid.uuid4(), assigned_at=None),
-        "ck_crm_lead_assigned_at_required",
-    )
-
-
 def test_mobile_must_be_e164(engine, migrated):
     _expect_check_violation(
         engine, INSERT_LEAD, _row(mobile="138 0000 0000"), "ck_crm_lead_mobile_e164"

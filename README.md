@@ -11,7 +11,7 @@ crm/
   migrations/versions/0001_lead_table.py          建设 crm_lead + 全部约束与索引
   migrations/versions/0002_interaction_lead_fk.py 为 crm_interaction.lead_id 补外键
 tests/
-  test_lead_constraints.py   26 个约束用例（状态 / 初判分 / 负责人 / 来源 ...）
+  test_lead_constraints.py   25 个约束用例（状态 / 初判分 / 负责人 / 来源 ...）
   test_migration_roundtrip.py 21 个往返、零漂移、外键、索引、扩展归属与占用检查用例
 ```
 
@@ -81,7 +81,7 @@ new --assign--> assigned --first_touch--> contacting --qualify--> qualified --co
 `no_demand` 无需求、`unreachable` 联系不上、`duplicate` 重复、`competitor` 竞品、
 `other` 其他。仅当状态为 `disqualified` / `recycled` 时可写。
 
-## 五、数据库约束（10 个 CHECK + 1 个自引用外键）
+## 五、数据库约束（9 个 CHECK + 1 个自引用外键）
 
 | 约束 | 内容 |
 | --- | --- |
@@ -91,7 +91,6 @@ new --assign--> assigned --first_touch--> contacting --qualify--> qualified --co
 | `ck_crm_lead_disqualify_reason_status` | 原因是 NULL 或状态 ∈ {disqualified, recycled} |
 | `ck_crm_lead_initial_score_range` | `initial_score IS NULL OR initial_score BETWEEN 0 AND 100` |
 | `ck_crm_lead_owner_required` | 状态 ∈ {assigned, contacting, qualified, converted} 时 `owner_user_id` 非空 |
-| `ck_crm_lead_assigned_at_required` | 状态 `assigned` 时 `assigned_at` 非空 |
 | `ck_crm_lead_contacted_at_required` | 状态 `contacting` 时 `first_contacted_at` 非空 |
 | `ck_crm_lead_merged_into_not_self` | `merged_into_id` 不能等于自身 `id` |
 | `ck_crm_lead_mobile_e164` | `mobile` 为 NULL 或匹配 `^\+[1-9][0-9]{6,14}$` |
@@ -229,7 +228,7 @@ CI（`.github/workflows/ci.yml`）在 `postgres:16` 服务容器上跑同一套�
 ### 无 contrib 实例上的验证开关（仅供测试，默认关闭）
 
 有些开发机或托管实例没有 e2e 扩展包，`pg_trgm` 不可安装。为了让**其余全部 DDL**
-（字段、10 个 CHECK、自引用外键、另外三个组合索引、`crm_interaction` 外键）在那种
+（字段、9 个 CHECK、自引用外键、另外三个组合索引、`crm_interaction` 外键）在那种
 机器上仍能被真实地往返验证，测试套件在检测到服务器没有 `pg_trgm` 时会设环境变量
 `CRM_LEAD_TEST_SKIP_TRGM_INDEX=1`，迁移随即跳过两条企业名索引的 DDL，其余一字不改。
 
@@ -254,7 +253,7 @@ CI（`.github/workflows/ci.yml`）在 `postgres:16` 服务容器上跑同一套�
 
 | 证明什么 | 证据文件 | 结论 |
 | --- | --- | --- |
-| AC1：`upgrade head` → `downgrade -1` → `upgrade head` → `alembic check` 零漂移（带 contrib，真 GIN 在库） | `docs/evidence/pg16-with-contrib-roundtrip.txt` | 每一步 `EXIT=0`；`alembic check` 输出 `No new upgrade operations detected.`；`pg_indexes` 六行含 `USING gin (company_name trgm.gin_trgm_ops)` 与 `USING btree (company_name text_pattern_ops)`；`pg_constraint` 为 10 个 CHECK + 1 个外键 + 1 个主键 |
+| AC1：`upgrade head` → `downgrade -1` → `upgrade head` → `alembic check` 零漂移（带 contrib，真 GIN 在库） | `docs/evidence/pg16-with-contrib-roundtrip.txt` | 每一步 `EXIT=0`；`alembic check` 输出 `No new upgrade operations detected.`；`pg_indexes` 六行含 `USING gin (company_name trgm.gin_trgm_ops)` 与 `USING btree (company_name text_pattern_ops)`；`pg_constraint` 为 9 个 CHECK + 1 个外键 + 1 个主键 |
 | AC1 的彻底回退：`downgrade base` 把表、索引、`trgm` schema 与扩展一起清掉，再 `upgrade head` 重建 | 同上 | `to_regclass('public.crm_lead')` 与 `to_regnamespace('trgm')` 都为空、`pg_extension` 里 `pg_trgm` 计数 0；再次 `upgrade head` 与 `check` 均 `EXIT=0` |
 | AC2/AC3：`ck_crm_lead_owner_required` 与 `ck_crm_lead_initial_score_range` 真的在拦 | `docs/evidence/pg16-with-contrib-check-injection.txt` | 5 条违规语句全部 `SQLSTATE=23514` 且 `constraint=` 是对应约束名，3 条合法入库，表内 3 行 |
 | 前置条件可执行：`pg_trgm` 从哪来 | `docs/evidence/pg16-trgm-prerequisite.txt` | 官方 `postgres:16` 镜像 `pg_available_extensions` 返回 `pg_trgm|1.6`；`dpkg -S` 指向 `postgresql-16`；`postgresql-contrib-16` 在该仓库无 Candidate；Ubuntu noble 的元包是 `postgresql-contrib` |

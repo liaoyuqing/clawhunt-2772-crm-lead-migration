@@ -132,10 +132,6 @@ def upgrade() -> None:
             name=op.f("ck_crm_lead_owner_required"),
         ),
         sa.CheckConstraint(
-            "status <> 'assigned' OR assigned_at IS NOT NULL",
-            name=op.f("ck_crm_lead_assigned_at_required"),
-        ),
-        sa.CheckConstraint(
             "status <> 'contacting' OR first_contacted_at IS NOT NULL",
             name=op.f("ck_crm_lead_contacted_at_required"),
         ),

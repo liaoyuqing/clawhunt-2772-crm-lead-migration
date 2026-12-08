@@ -25,7 +25,7 @@ $ psql -c "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE co
   fk_crm_interaction_lead_id_crm_lead | FOREIGN KEY (lead_id) REFERENCES crm_lead(id) ON DELETE SET NULL
 
 $ psql -c "SELECT (SELECT count(*) FROM information_schema.columns WHERE table_name='crm_lead') AS lead_cols, (SELECT count(*) FROM pg_constraint WHERE conrelid='crm_lead'::regclass AND contype='c') AS checks, (SELECT count(*) FROM pg_constraint WHERE conrelid='crm_lead'::regclass AND contype='f') AS fks, (SELECT count(*) FROM pg_indexes WHERE tablename='crm_lead' AND indexname <> 'pk_crm_lead') AS secondary_indexes, (SELECT count(*) FROM pg_available_extensions WHERE name='pg_trgm') AS trgm_available"
-  24 | 10 | 1 | 5 | 1
+  24 | 9 | 1 | 5 | 1
 
 $ alembic check
 No new upgrade operations detected.

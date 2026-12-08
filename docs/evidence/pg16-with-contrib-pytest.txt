@@ -1,12 +1,9 @@
-============================= test session starts =============================
-platform win32 -- Python 3.11.9, pytest-8.4.2, pluggy-1.7.0
-rootdir: E:\AI接单\tools\_tmp\repo2772_r5
-configfile: pyproject.toml
-testpaths: tests
-collected 49 items
+................................................                         [100%]
+============================== warnings summary ===============================
+crm\models\lead.py:1
+  E:\AI接单\tools\_tmp\repo2772_r6\crm\models\lead.py:1: DeprecationWarning: invalid escape sequence '\-'
+    """``crm_lead`` - inbound sales lead of the member-space platform.
 
-tests\test_lead_constraints.py ..........................                [ 53%]
-tests\test_migration_roundtrip.py .......................                [100%]
-
-- generated xml file: E:\AI接单\tools\_tmp\repo2772_r5\docs\evidence\junit-contrib-final.xml -
-============================= 49 passed in 21.48s =============================
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+- generated xml file: E:\AI接单\tools\_tmp\repo2772_r6\docs\evidence\junit-contrib-final.xml -
+48 passed, 1 warning in 23.64s
