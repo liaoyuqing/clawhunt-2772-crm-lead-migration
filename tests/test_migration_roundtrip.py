@@ -22,6 +22,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 
+from crm.migrations.helpers import TRGM_SCHEMA_OWNER
 from crm.models.interaction import INTERACTION_LEAD_FK
 from tests.support.baseline import build_baseline_model_objects
 from tests.support.constraints import foreign_keys, indexes
@@ -362,3 +363,106 @@ def test_upgrade_stops_without_pg_trgm_and_leaves_nothing_behind(
         )
     assert no_lead is False
     assert version_rows == 0
+# ---------------------------------------------------------------------------
+# Ownership of the pg_trgm extension and of its schema
+# ---------------------------------------------------------------------------
+def _trgm_state(engine: Engine) -> tuple[bool, str | None, str | None]:
+    """(schema exists, extension schema, schema comment) on one database."""
+
+    with engine.connect() as conn:
+        schema = conn.execute(
+            text("SELECT to_regnamespace('trgm') IS NOT NULL")
+        ).scalar()
+        ext_schema = conn.execute(
+            text(
+                "SELECT n.nspname FROM pg_extension e"
+                " JOIN pg_namespace n ON n.oid = e.extnamespace"
+                " WHERE e.extname = 'pg_trgm'"
+            )
+        ).scalar()
+        comment = conn.execute(
+            text("SELECT obj_description(oid, 'pg_namespace') FROM pg_namespace"
+                 " WHERE nspname = 'trgm'")
+        ).scalar()
+    return bool(schema), ext_schema, comment
+
+
+def _server_has_pg_trgm(engine: Engine) -> bool:
+    with engine.connect() as conn:
+        return bool(
+            conn.execute(
+                text("SELECT count(*) FROM pg_available_extensions WHERE name = 'pg_trgm'")
+            ).scalar()
+        )
+
+
+def test_downgrade_base_removes_the_trgm_schema_it_created(
+    engine, alembic_cfg, migrated, trigram_switch_cleared
+):
+    """The schema and the extension the upgrade created are gone after base.
+
+    Nothing of this migration may stay behind once it is downgraded, so the
+    trigram schema is asserted to be absent, not merely the table.
+    """
+
+    if not _server_has_pg_trgm(engine):
+        pytest.skip("the server ships no contrib, so no extension is installed")
+    schema, ext_schema, comment = _trgm_state(engine)
+    assert (schema, ext_schema) == (True, "trgm")
+    assert comment == TRGM_SCHEMA_OWNER, "upgrade marks the schema it created"
+
+    command.downgrade(alembic_cfg, "base")
+
+    schema, ext_schema, _comment = _trgm_state(engine)
+    assert schema is False, "trgm schema removed by downgrade base"
+    assert ext_schema is None, "pg_trgm extension removed by downgrade base"
+    command.upgrade(alembic_cfg, "head")
+    assert _trgm_state(engine)[:2] == (True, "trgm"), "the next upgrade rebuilds it"
+
+
+def test_downgrade_keeps_an_extension_installed_elsewhere(engine, alembic_cfg):
+    """An extension pre-installed by the operator survives the round trip.
+
+    The extension is created in public *before* the first upgrade: the
+    migration stops with the actionable hint, and after the hint is followed
+    the extension is used but never claimed, so a downgrade keeps it.
+    """
+
+    if not _server_has_pg_trgm(engine):
+        pytest.skip("the server ships no contrib, so no extension can be installed")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA public"))
+
+    with pytest.raises(RuntimeError) as caught:
+        command.upgrade(alembic_cfg, "head")
+    assert "ALTER EXTENSION pg_trgm SET SCHEMA trgm" in str(caught.value)
+
+    # The operator follows the hint (the schema first, then the move); from here
+    # the extension is in trgm but was not created by this migration, so the
+    # schema carries no ownership marker.
+    with engine.begin() as conn:
+        conn.execute(text("CREATE SCHEMA trgm"))
+        conn.execute(text("ALTER EXTENSION pg_trgm SET SCHEMA trgm"))
+    command.upgrade(alembic_cfg, "head")
+    command.downgrade(alembic_cfg, "base")
+
+    schema, ext_schema, comment = _trgm_state(engine)
+    assert (schema, ext_schema) == (True, "trgm"), "the pre-installed extension stays"
+    assert comment is None, "a downgrade never claims an extension it did not create"
+
+
+def test_trgm_switch_neither_creates_nor_removes_schema(db_url, alembic_cfg, monkeypatch):
+    """With the test switch on nothing trigram-related is created or dropped."""
+
+    from crm.migrations import helpers
+
+    monkeypatch.setattr(helpers, "extension_available", lambda name: False)
+    monkeypatch.setenv(helpers.TRGM_INDEX_SKIP_ENV_VAR, "1")
+    engine = sqlalchemy.create_engine(db_url)
+    try:
+        command.upgrade(alembic_cfg, "head")
+        assert _trgm_state(engine)[:2] == (False, None)
+        command.downgrade(alembic_cfg, "base")
+        assert _trgm_state(engine)[:2] == (False, None)
+    finally:
+        engine.dispose()

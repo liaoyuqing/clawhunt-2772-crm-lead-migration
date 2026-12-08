@@ -26,6 +26,7 @@ from sqlalchemy.dialects import postgresql
 from crm.migrations.helpers import (
     LEAD_ID_COMMENT,
     capture_interaction_comments,
+    release_pg_trgm,
     require_pg_trgm,
     restore_interaction_comments,
     trgm_index_disabled,
@@ -249,3 +250,9 @@ def downgrade() -> None:
     op.drop_index("ix_crm_lead_org_owner_status", table_name="crm_lead")
     op.drop_index("ix_crm_lead_org_status_due", table_name="crm_lead")
     op.drop_table("crm_lead")
+    # Last, and only now: the GIN index above depended on the operator class of
+    # pg_trgm, so the extension is dropped after the table.  release_pg_trgm
+    # removes the trgm schema and the extension only when upgrade() created
+    # them (the schema carries its ownership marker); an extension that was
+    # installed before this migration, in trgm or elsewhere, stays untouched.
+    release_pg_trgm(conn)

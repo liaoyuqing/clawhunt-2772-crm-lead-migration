@@ -24,6 +24,26 @@ INTERACTION_LEAD_FK = "fk_crm_interaction_lead_id_crm_lead"
 #: Comment written on crm_interaction.lead_id by this migration.
 LEAD_ID_COMMENT = "CRM lead this interaction belongs to (see crm_lead)"
 
+#: Ownership marker of the ``trgm`` schema.
+#:
+#: ``upgrade()`` writes it with ``COMMENT ON SCHEMA trgm`` right after it
+#: creates the schema, and ``downgrade()`` reads it back in whatever process
+#: runs the downgrade: a module-level flag would be lost between processes,
+#: the catalog comment is not.  It is the only proof that *this migration*
+#: created the schema and the extension, so a pre-installed extension --
+#: in ``trgm`` or anywhere else -- is never dropped by a downgrade.
+TRGM_SCHEMA_OWNER = "clawhunt-2772:s2-crm-005:created-by-0001_lead_table"
+
+#: Actionable message for a pg_trgm that already lives in another schema.
+PG_TRGM_ELSEWHERE = (
+    "pg_trgm is already installed in schema \"%s\" (%s), not in \"%s\". "
+    "This migration installs it into its own schema \"%s\" and manages the "
+    "extension's lifecycle (downgrade removes what the upgrade created), so "
+    "it stops instead of reusing or moving an extension it does not own. "
+    "Move it first with: ALTER EXTENSION pg_trgm SET SCHEMA %s; "
+    "then run the upgrade again."
+)
+
 
 #: Opt-out used *only* by the test suite of a server without contrib.  It
 #: pins the two company-name index statements off so the rest of the DDL can
@@ -49,6 +69,22 @@ def extension_available(name: str) -> bool:
     return row is not None
 
 
+def pg_trgm_installation() -> tuple[str, str] | None:
+    """``(schema, comment)`` of the installed pg_trgm, or ``None``.
+
+    ``pg_extension`` is asked, not ``pg_available_extensions``: the second
+    catalog only says the files ship with the server, the first says the
+    extension is installed and in which schema.
+    """
+
+    row = op.get_bind().exec_driver_sql(
+        "SELECT n.nspname, COALESCE(obj_description(n.oid, 'pg_namespace'), '')"
+        "  FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace"
+        " WHERE e.extname = 'pg_trgm'"
+    ).first()
+    return (row[0], row[1]) if row else None
+
+
 def require_pg_trgm() -> None:
     """Install pg_trgm into its own schema, or stop the upgrade.
 
@@ -59,6 +95,14 @@ def require_pg_trgm() -> None:
     upgrade with an actionable message instead of quietly creating a weaker
     index under the same name.
 
+    Ownership is recorded, not guessed: an extension this migration creates
+    is marked by :data:`TRGM_SCHEMA_OWNER` in the comment of the ``trgm``
+    schema (the table itself is dropped first by ``downgrade``, the schema
+    and the extension go with :func:`release_pg_trgm`).  An extension that
+    was already installed in ``trgm`` is used as is and left alone by any
+    downgrade; one installed in another schema stops the upgrade with the
+    ``ALTER EXTENSION ... SET SCHEMA trgm`` hint.
+
     The test-only switch (``CRM_LEAD_TEST_SKIP_TRGM_INDEX``, never set in CI or
     production) skips the install and the two index statements on a server that
     has no contrib package, so the rest of the DDL can still be exercised; every
@@ -67,12 +111,27 @@ def require_pg_trgm() -> None:
     nothing behind.
     """
 
+    installed = pg_trgm_installation()
+    if installed is not None:
+        schema = installed[0]
+        if schema == PG_TRGM_SCHEMA:
+            # Already where this migration wants it.  The comment decides the
+            # ownership: with our marker an earlier run of this revision built
+            # it (and its downgrade releases it), without it the operator
+            # installed it and no downgrade may touch it.
+            trgm_opclass()  # raises when the extension landed without its operator class
+            return
+        raise RuntimeError(
+            PG_TRGM_ELSEWHERE
+            % (schema, PG_TRGM_SCHEMA, PG_TRGM_SCHEMA, PG_TRGM_SCHEMA, PG_TRGM_SCHEMA)
+        )
+
     if not extension_available("pg_trgm"):
         if trgm_index_disabled():
             # Test-only path (never set in CI or production): the server has no
             # contrib package, so neither the extension nor the two index
-            # statements that need it are created.  The callers that turn the
-            # switch on assert the indexes are absent afterwards.
+            # statements that need it are created -- and neither is the schema,
+            # so nothing is left for a downgrade to clean up.
             return
         # The switch never relaxes the requirement: the project ships the
         # trigram index with the migration, and the test suite of a server
@@ -80,16 +139,50 @@ def require_pg_trgm() -> None:
         # the environment.  A production run therefore stops here, before
         # the table is created, and leaves no half-built schema behind.
         raise RuntimeError(PG_TRGM_MISSING)
+
     conn = op.get_bind()
     conn.exec_driver_sql(f"CREATE SCHEMA IF NOT EXISTS {PG_TRGM_SCHEMA}")
     conn.exec_driver_sql(
         f"CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA {PG_TRGM_SCHEMA}"
     )
+    # Only now does the schema belong to this migration: the marker is written
+    # after both statements succeeded, in the same transaction, so a failed
+    # upgrade rolls the comment back together with the extension.
+    conn.exec_driver_sql(
+        f"COMMENT ON SCHEMA {PG_TRGM_SCHEMA} IS '{TRGM_SCHEMA_OWNER}'"
+    )
     trgm_opclass()  # raises when the extension landed without its operator class
 
 
+def release_pg_trgm(conn) -> None:
+    """Remove the extension and the schema *if this migration created them*.
+
+    Called by the ``downgrade()`` of revision 0001 after the table and its
+    indexes are gone -- the GIN index depends on the operator class, so the
+    other order would be refused by PostgreSQL.  The ownership marker is the
+    catalog comment of the schema, which survives process boundaries; an
+    extension that carries no marker (installed by the operator, in ``trgm``
+    or in another schema) is left exactly as found.
+
+    Both drops are ``RESTRICT`` (the default): if something else started to
+    depend on the extension, or the schema holds another object, PostgreSQL
+    raises and the downgrade stops loudly instead of destroying the work of
+    someone else.
+    """
+
+    comment = conn.exec_driver_sql(
+        "SELECT obj_description(oid, 'pg_namespace') FROM pg_namespace"
+        " WHERE nspname = %s",
+        (PG_TRGM_SCHEMA,),
+    ).scalar()
+    if comment != TRGM_SCHEMA_OWNER:
+        return  # not ours: never touch a pre-installed extension or schema
+    conn.exec_driver_sql("DROP EXTENSION IF EXISTS pg_trgm")
+    conn.exec_driver_sql(f"DROP SCHEMA IF EXISTS {PG_TRGM_SCHEMA}")
+
+
 def trgm_opclass() -> str:
-    """``gin_trgm_ops`` resolved through the current search_path."""
+    """``gin_trgm_ops`` qualified by the schema the extension lives in."""
 
     conn = op.get_bind()
     installed = conn.exec_driver_sql(
