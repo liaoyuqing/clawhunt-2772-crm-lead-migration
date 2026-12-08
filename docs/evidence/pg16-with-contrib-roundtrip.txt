@@ -45,6 +45,9 @@ $ psql -c "SELECT count(*) FROM pg_constraint WHERE conname='fk_crm_interaction_
 $ psql -c "SELECT to_regclass('crm_interaction') IS NOT NULL"
   False
 
+$ psql -c 'SELECT version_num FROM alembic_version'
+  0001_lead_table
+
 $ alembic downgrade base
 INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
 INFO  [alembic.runtime.migration] Will assume transactional DDL.
