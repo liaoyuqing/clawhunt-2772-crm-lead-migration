@@ -148,8 +148,11 @@ python -m alembic check               # 输出 No new upgrade operations detecte
 建成弱索引——那样 `LIKE '%关键字%'` 会退化成全表扫描而没人发现。
 `ix_crm_lead_company_name_prefix` 则保证等值与 `'前缀%'` 检索在任何服务器上都走索引。
 
-CI（`.github/workflows/ci.yml`）在 PostgreSQL 16 服务容器上先装
-`postgresql-contrib`，再跑同一套迁移与测试，走的是真正的 GIN 分支。
+CI（`.github/workflows/ci.yml`）在 PostgreSQL 16 服务容器上跑同一套迁移与测试，
+走的是真正的 GIN 分支。官方 `postgres:16` 镜像自带 contrib，因此 CI 不再按包名
+安装扩展（Ubuntu 源里没有 `postgresql-16-contrib` 这个包名，装了反而会失败），
+改为由 `scripts/ci_preflight.py` 校验 `pg_available_extensions` 里确有 `pg_trgm`
+并建好测试用的模板库；扩展不可用时该步骤直接失败，不会带着弱索引往下跑。
 
 ### 无 contrib 实例上的验证开关（仅供测试，默认关闭）
 

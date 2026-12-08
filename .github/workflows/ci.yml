@@ -28,19 +28,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      # contrib ships pg_trgm, which the migration requires: the GIN trigram
-      # index is part of the contract and is never replaced by a B-tree.
-      - name: install PostgreSQL 16 contrib (pg_trgm)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends postgresql-16-contrib postgresql-client-16
       - name: install Python dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
-      - name: create the pytest template database
+      # contrib ships pg_trgm, which the migration requires: the GIN trigram
+      # index is part of the contract and is never replaced by a B-tree. The
+      # postgres:16 image already carries contrib, so this step verifies the
+      # extension and prepares the template database instead of installing a
+      # package by name.
+      - name: verify pg_trgm and create the pytest template database
         run: |
-          PGPASSWORD=ci-only-password psql -h postgres -U postgres -d crm_ci -c 'CREATE DATABASE crm_ci_template'
+          python scripts/ci_preflight.py
       - name: database round trip
         run: |
           python -m alembic upgrade head
