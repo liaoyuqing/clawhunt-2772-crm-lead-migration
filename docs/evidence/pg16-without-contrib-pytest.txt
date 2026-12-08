@@ -1,6 +1,8 @@
-$ python -m pytest tests -q  (TEST_DATABASE_URL=<native instance>, switch unset)
-......................................s...                               [100%]
--------- generated xml file: E:\AI接单\tools\_tmp\junit-native-final.xml --------
-41 passed, 1 skipped in 259.64s (0:04:19)
-
-EXIT=0
+﻿$ python -m pytest tests -p no:cacheprovider -rfEs --no-header --junitxml=<junit path>
+......................................s...ss.                            [100%]
+---------- junit report written --------------
+=========================== short test summary info ===========================
+SKIPPED [1] tests\test_migration_roundtrip.py:285: the server ships no contrib, so no GIN index can exist
+SKIPPED [1] tests\test_migration_roundtrip.py:409: the server ships no contrib, so no extension is installed
+SKIPPED [1] tests\test_migration_roundtrip.py:432: the server ships no contrib, so no extension can be installed
+42 passed, 3 skipped in 21.79s
