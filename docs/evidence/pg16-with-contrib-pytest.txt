@@ -1,4 +1,5 @@
-﻿$ python -m pytest tests -p no:cacheprovider -rfEs --no-header --junitxml=<junit path>
-.............................................                            [100%]
----------- junit report written --------------
-45 passed in 25.22s
+$ python -m pytest tests -p no:cacheprovider --no-header -rfEs
+...............................................                          [100%]
+47 passed in 21.63s
+
+EXIT=0

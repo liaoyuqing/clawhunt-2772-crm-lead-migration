@@ -12,7 +12,7 @@ crm/
   migrations/versions/0002_interaction_lead_fk.py 为 crm_interaction.lead_id 补外键
 tests/
   test_lead_constraints.py   26 个约束用例（状态 / 初判分 / 负责人 / 来源 ...）
-  test_migration_roundtrip.py 19 个往返、零漂移、外键、索引与扩展归属用例
+  test_migration_roundtrip.py 21 个往返、零漂移、外键、索引、扩展归属与占用检查用例
 ```
 
 ## 一、字段
@@ -142,36 +142,89 @@ python -m alembic check               # 输出 No new upgrade operations detecte
 连接串只从环境变量 `DATABASE_URL` 读取，仓库内任何文件都不含口令；
 `.env.example` 只有注释与空值。若 `psycopg` 连接串里含特殊字符，按 URL 规则转义（`#` 写成 `%23`）。
 
-`pg_trgm` 是迁移的硬性前置：0001 会把它装进独立的 `trgm` schema（不放进 `public`，
-业务 SQL 的 `%` 运算符不会被偷偷改写），再建 `GIN (company_name trgm.gin_trgm_ops)`。
-服务器若是不带 contrib 的精简构建，升级会直接报错并提示安装 contrib，**不会**悄悄
-建成弱索引——那样 `LIKE '%关键字%'` 会退化成全表扫描而没人发现。
-`ix_crm_lead_company_name_prefix` 则保证等值与 `'前缀%'` 检索在任何服务器上都走索引。
+`pg_trgm` 是**工单硬性前置**，不是可选增强：需求明文要求 `company_name` 建 GIN 三元组
+索引，而三元组索引只有 `pg_trgm` 能提供。0001 会把它装进独立的 `trgm` schema（不放进
+`public`，业务 SQL 的 `%` 运算符不会被偷偷改写），再建
+`GIN (company_name trgm.gin_trgm_ops)`。扩展缺失时升级**直接失败退出**，绝不建一个同名
+B-tree 顶替——那样 `LIKE '%关键字%'` 会静默退化成全表扫描，而索引名字看上去还是对的。
+下面「准备好 pg_trgm（前置条件）」是可以照抄执行的**正向步骤**；第「反证」小节只是
+说明这条硬性要求确实生效，不是推荐用法。
+
+#### 准备好 pg_trgm（前置条件，照抄可执行）
+
+**官方 `postgres:16` 镜像自带 contrib，不需要再装扩展包。** 先实测确认：
+
+```bash
+docker run -d --name pg16trgm -e POSTGRES_PASSWORD=postgres -p 5433:5432 postgres:16
+docker exec pg16trgm psql -U postgres -tAc \
+  "SELECT name, default_version FROM pg_available_extensions WHERE name = 'pg_trgm'"
+# 期望输出：pg_trgm|1.6
+```
+
+自建实例上按发行版选一条（两条都在本机实测过）：
+
+| 发行版 / 来源 | 实际可用的包 | 说明 |
+| --- | --- | --- |
+| 官方 `postgres:16` 镜像、Debian trixie + PGDG | **`postgresql-16`** | 扩展文件就在服务器包里：`dpkg -S /usr/share/postgresql/16/extension/pg_trgm.control` 返回 `postgresql-16: …`；`apt-cache show postgresql-16` 里有 `Provides: postgresql-contrib-16`。**没有** `postgresql-16-contrib` 这个包（`apt-cache policy postgresql-contrib-16` 的 Candidate 是 none）。装 `postgresql-16` 即可 |
+| Ubuntu 24.04 (noble) | **`postgresql-contrib`** | 元包，`Depends: postgresql-contrib-16`，由 `postgresql-16` 满足（`Provides: postgresql-contrib-16`）。`apt-get install -y postgresql-contrib` |
+
+装完后用同一条 `pg_available_extensions` 查询确认 `pg_trgm` 的 `default_version` 是 `1.6`，
+再跑迁移。完整实测记录见 `docs/evidence/pg16-trgm-prerequisite.txt`。
+
+**如果扩展已经装在别的 schema**：升级会报错并给出
+`ALTER EXTENSION pg_trgm SET SCHEMA trgm;` 的修正方法，本迁移不静默搬动别人的扩展。
+
+#### 反证：缺扩展时升级必须失败（证明不会静默降级）
+
+这一段是**设计选择的反面证明**，不是推荐用法：把扩展文件从服务器上拿掉（或用一个不带
+contrib 的精简构建），`alembic upgrade head` 必须退出码 1，且库里不留半成品。
+
+```bash
+# 在不带 contrib 的实例上
+python -m alembic upgrade head      # EXIT=1，RuntimeError: pg_trgm extension is not available …
+# 事后检查：三样东西都不存在
+psql -c "SELECT to_regclass('public.crm_lead'), to_regnamespace('trgm'), to_regclass('public.alembic_version')"
+#         lead_table | trgm_schema | version_table
+#        ------------+-------------+---------------
+#                   |             |
+```
+
+原文见 `docs/evidence/pg16-without-contrib-upgrade-blocked.txt`（EXIT=1 与三个空值都在里面）。
 
 ### 扩展归属：谁建谁清
 
-`trgm` schema 与 `pg_trgm` 只在本迁移**确实创建了它们**时才属于本迁移：
+`trgm` schema 与 `pg_trgm` 只在本迁移**确实创建了它们**时才属于本迁移。下面三点是它
+为什么可以安全 `DROP` 的理由：
 
-* 升级时先查 `pg_extension`。没装 → 建 `trgm` schema、安装扩展，并把固定标记串写进
-  `COMMENT ON SCHEMA trgm`（模块级变量跨进程会丢，库里的注释不会，`downgrade` 才能在另一个
-  进程里认领归属）；已经装在 `trgm` → 直接用，不认领（不是本迁移装的）；
-* 已经装在别的 schema（例如 `public`）→ 升级**报错中止**并给出
-  `ALTER EXTENSION pg_trgm SET SCHEMA trgm;` 的修正方法，不静默迁移别人的扩展；
-* `0001.downgrade()` 删完表与索引（GIN 索引依赖 `trgm.gin_trgm_ops`，必须先删）后调用
-  `release_pg_trgm(conn)`：schema 注释不是本迁移写的 → 直接返回，预装的扩展一根毫毛都不动；
-  是本迁移写的 → `DROP EXTENSION IF EXISTS pg_trgm` 与 `DROP SCHEMA IF EXISTS trgm`，
-  两条都走默认 RESTRICT：别人在扩展里有依赖对象、或 schema 里还有别的对象时报错停下，
-  不会替别人连带删除；
-* 照应上面那个测试开关：开关打开时既不建 schema 也不建扩展，降级自然也不会误删。
+1. **归属判定**：升级时先查 `pg_extension`。没装 → 建 `trgm` schema、安装扩展，并把固定
+   标记串写进 `COMMENT ON SCHEMA trgm`（模块级变量跨进程会丢，库里的注释不会，`downgrade`
+   才能在另一个进程里认领归属）；已经装在 `trgm` → 直接用，**不认领**（不是本迁移装的）；
+   装在别的 schema（例如 `public`）→ 升级**报错中止**并给出修正方法。降级时注释不等于本迁移
+   的标记就直接返回，预装在他处的扩展绝不认领、绝不删。
+2. **依赖顺序**：GIN 索引依赖 `trgm.gin_trgm_ops`，所以 `downgrade()` 的顺序是
+   删外键 → 删索引 → 删表 → `release_pg_trgm()`。顺序反了 PostgreSQL 会因为 RESTRICT
+   直接报错（它不允许在操作符类还有索引依赖时删扩展）。
+3. **删前占用检查**：`release_pg_trgm()` 在 DROP 之前先查 `pg_depend`，把「扩展的成员对象」
+   与被「别人建在扩展之上的对象」分开：前者随扩展一起消失，后者是本迁移不该动的。仍有外部
+   依赖时抛 `RuntimeError` 中止，不盲目 DROP。实测：另一张表上建的
+   `GIN (company_name trgm.gin_trgm_ops)` 会让 `alembic downgrade base` 退出码 1 并报
+   `pg_trgm cannot be released because 1 object(s) outside this migration still depend on it:
+   pg_class index other_leads.other_leads_company_trgm`，扩展与 schema 原样保留；把那个索引删掉
+   之后同一条降级命令退出码 0。原文见 `docs/evidence/pg16-trgm-extension-in-use.txt`。
+
+两条 DROP 都走默认 RESTRICT：schema 里还有别的对象时 PostgreSQL 同样报错停下，
+不会替别人连带删除。
 
 对应测试：`test_downgrade_base_removes_the_trgm_schema_it_created`（自建的降到底必须消失）、
-`test_downgrade_keeps_an_extension_installed_elsewhere`（预装的不许删、升级先报错）。
+`test_downgrade_keeps_an_extension_installed_elsewhere`（预装的不许删、升级先报错）、
+`test_downgrade_refuses_to_drop_an_extension_that_is_still_in_use`（外部依赖时降级必须中止）
+与 `test_occupancy_check_lists_only_foreign_users`（占用检查只报别人的对象）。
 
-CI（`.github/workflows/ci.yml`）在 PostgreSQL 16 服务容器上跑同一套迁移与测试，
-走的是真正的 GIN 分支。官方 `postgres:16` 镜像自带 contrib，因此 CI 不再按包名
-安装扩展（Ubuntu 源里没有 `postgresql-16-contrib` 这个包名，装了反而会失败），
-改为由 `scripts/ci_preflight.py` 校验 `pg_available_extensions` 里确有 `pg_trgm`
-并建好测试用的模板库；扩展不可用时该步骤直接失败，不会带着弱索引往下跑。
+CI（`.github/workflows/ci.yml`）在 `postgres:16` 服务容器上跑同一套迁移与测试，走的是
+真正的 GIN 分支。官方镜像自带 contrib，所以 CI **不按包名装扩展**（Ubuntu 源里没有
+`postgresql-16-contrib`；在 Debian/PGDG 上这个包名同样不存在，装了只会报「找不到包」），
+改为由 `scripts/ci_preflight.py` 校验 `pg_available_extensions` 里确有 `pg_trgm` 并建好
+测试用的模板库；扩展不可用时该步骤直接失败，不会带着弱索引往下跑。
 
 ### 无 contrib 实例上的验证开关（仅供测试，默认关闭）
 
@@ -195,18 +248,24 @@ CI（`.github/workflows/ci.yml`）在 PostgreSQL 16 服务容器上跑同一套�
 
 ### AC1 的两态证据（有无 contrib 各一）
 
-交付证据来自两台不同的 PostgreSQL 16 实例，必须分开读：一台**不带 contrib**
-（`docs/evidence/pg16-extensions.txt` 是那台机器的 `pg_available_extensions` 原始清单，
-只有 `plpgsql` 与 `vector`），一台**带 contrib**（扩展目录里有 `pg_trgm` 1.6）：
+交付证据来自两台不同的 PostgreSQL 16.16 实例，必须分开读：一台**带 contrib**
+（`pg_available_extensions` 里有 `pg_trgm` 1.6），一台**不带 contrib**（扩展目录里没有
+`pg_trgm` 文件）。各文件证明哪一条，按下表对号入座：
 
-| 范围 | 在哪验证 | 结论 |
+| 证明什么 | 证据文件 | 结论 |
 | --- | --- | --- |
-| `upgrade head` → `downgrade -1` → `upgrade head` → `alembic check` | 本机 PostgreSQL 16，**开关打开、两条企业名索引不创建** | 全部成功，`alembic check` 输出 `No new upgrade operations detected.`；字段、10 个 CHECK、自引用外键、三个组合索引、`crm_interaction` 外键逐项断言 |
-| 缺扩展时 `upgrade head` 的行为 | 本机 PostgreSQL 16 实跑，另有 pytest 用例 `test_upgrade_stops_without_pg_trgm_and_leaves_nothing_behind`（用例自己把开关关掉再跑） | 报错退出、库里不留任何表（无 `crm_lead`、无 `alembic_version` 行） |
-| 真 GIN 三元组索引 + `text_pattern_ops` 前缀索引 | PostgreSQL 16 带 contrib（扩展目录用 `pg_available_extensions` 确认有 `pg_trgm` 1.6），交付时实跑；落盘原文 `docs/evidence/pg16-with-contrib-roundtrip.txt` 与 `docs/evidence/pg16-with-contrib-check-injection.txt` | `pg_indexes` 显示 `USING gin (company_name trgm.gin_trgm_ops)` 与 `USING btree (company_name text_pattern_ops)`（不是 B 树顶替），`downgrade -1` 后两条索引消失、再升级回来，`alembic check` 输出 `No new upgrade operations detected.`；`pytest` 45 例全绿，其中 `test_trigram_indexes_are_real_not_a_weaker_stand_in` 断言索引方法为 `gin` 且定义里含 `gin_trgm_ops`；CHECK 反例在该库上同样被 `23514` 拒绝 |
+| AC1：`upgrade head` → `downgrade -1` → `upgrade head` → `alembic check` 零漂移（带 contrib，真 GIN 在库） | `docs/evidence/pg16-with-contrib-roundtrip.txt` | 每一步 `EXIT=0`；`alembic check` 输出 `No new upgrade operations detected.`；`pg_indexes` 六行含 `USING gin (company_name trgm.gin_trgm_ops)` 与 `USING btree (company_name text_pattern_ops)`；`pg_constraint` 为 10 个 CHECK + 1 个外键 + 1 个主键 |
+| AC1 的彻底回退：`downgrade base` 把表、索引、`trgm` schema 与扩展一起清掉，再 `upgrade head` 重建 | 同上 | `to_regclass('public.crm_lead')` 与 `to_regnamespace('trgm')` 都为空、`pg_extension` 里 `pg_trgm` 计数 0；再次 `upgrade head` 与 `check` 均 `EXIT=0` |
+| AC2/AC3：`ck_crm_lead_owner_required` 与 `ck_crm_lead_initial_score_range` 真的在拦 | `docs/evidence/pg16-with-contrib-check-injection.txt` | 5 条违规语句全部 `SQLSTATE=23514` 且 `constraint=` 是对应约束名，3 条合法入库，表内 3 行 |
+| 前置条件可执行：`pg_trgm` 从哪来 | `docs/evidence/pg16-trgm-prerequisite.txt` | 官方 `postgres:16` 镜像 `pg_available_extensions` 返回 `pg_trgm|1.6`；`dpkg -S` 指向 `postgresql-16`；`postgresql-contrib-16` 在该仓库无 Candidate；Ubuntu noble 的元包是 `postgresql-contrib` |
+| 缺扩展时必须失败（反证，不是推荐用法） | `docs/evidence/pg16-without-contrib-upgrade-blocked.txt` | `alembic upgrade head` `EXIT=1`、`RuntimeError: pg_trgm extension is not available …`；事后 `crm_lead`、`trgm` schema、`alembic_version` 全空 |
+| 扩展仍被外部占用时降级必须中止 | `docs/evidence/pg16-trgm-extension-in-use.txt` | `alembic downgrade base` `EXIT=1`、`RuntimeError: pg_trgm cannot be released because 1 object(s) …`；扩展与 schema 原样保留；删掉外部索引后同一命令 `EXIT=0` |
+| AC1（不带 contrib 的一态）：其余全部 DDL 仍能往返 | `docs/evidence/pg16-without-contrib-pytest.txt`、`docs/evidence/junit-without-contrib-final.xml` | `42 passed, 5 skipped`，`EXIT=0`；两条企业名索引由测试专用开关钉掉，其余 DDL 一字不改 |
+| AC2/AC3/AC4 与扩展归属的全套用例（带 contrib） | `docs/evidence/pg16-with-contrib-pytest.txt`、`docs/evidence/junit-contrib-final.xml` | `47 passed`，`EXIT=0`；junit `tests=47 failures=0 errors=0 skipped=0` |
 
-换句话说：两态证据是分开录制的。不带 contrib 的实例证明「缺扩展时升级报错、不留半成品」以及「其余全部 DDL 往返零漂移」；带 contrib 的实例证明「升级真的建出 GIN 三元组索引与前缀索引，`downgrade -1` 后消失、再升级回来」。两条路径都在 PostgreSQL 16 上实跑过。以下其余内容描述的是不带 contrib 那一态。
-
+换句话说：带 contrib 的实例证明「升级真的建出 GIN 三元组索引与前缀索引，降级把它们连同
+扩展一起收干净，约束逐条在拦」；不带 contrib 的实例证明「缺扩展时升级报错、不留半成品」
+以及「其余全部 DDL 往返零漂移」。两条路径都在 PostgreSQL 16.16 上实跑过。
 ## 九、测试
 
 ```bash
@@ -220,16 +279,16 @@ python -m pytest tests
 * 断言直接读 `pg_constraint`：校验 SQLSTATE 为 `23514` 且 `diag.constraint_name`
   是对应约束名，因此「被拒绝」必须是**这条约束**拒绝的。
 
-PostgreSQL 16 实跑结果见交付正文：约束用例 26 例、迁移用例 19 例，共 45 例全部通过（带 contrib，真 GIN 索引在库）。
-原始输出在 `docs/evidence/pg16-with-contrib-pytest.txt`（`45 passed`，`EXIT=0`），
-同一轮次的 junit 报告是 `docs/evidence/junit-contrib-final.xml`（`tests=45 failures=0 errors=0 skipped=0`）。
+PostgreSQL 16 实跑结果见交付正文：约束用例 26 例、迁移用例 21 例，共 47 例全部通过（带 contrib，真 GIN 索引在库）。
+原始输出在 `docs/evidence/pg16-with-contrib-pytest.txt`（`47 passed`，`EXIT=0`），
+同一轮次的 junit 报告是 `docs/evidence/junit-contrib-final.xml`（`tests=47 failures=0 errors=0 skipped=0`）。
 服务器带 contrib 时，`test_trigram_indexes_are_real_not_a_weaker_stand_in` 与
 `test_composite_and_text_indexes_exist` 断言 GIN 三元组索引与 `text_pattern_ops` 索引
 真实存在（前者在服务器不带 contrib 时自动跳过）；不带 contrib 时
 `test_trigram_index_switch_is_checked` 断言它们被开关显式跳过、且没有被同名 B-tree 冒充。
 不带 contrib 那一态的原始输出在 `docs/evidence/pg16-without-contrib-pytest.txt`
-（`42 passed, 3 skipped`，`EXIT=0`，junit `docs/evidence/junit-without-contrib-final.xml` 记 `tests=45 skipped=3`）；
-跳过的是三条只在扩展存在时才有意义的用例：真 GIN 索引、自建 schema 与扩展被删、预装扩展不被删。
+（`42 passed, 5 skipped`，`EXIT=0`，junit `docs/evidence/junit-without-contrib-final.xml` 记 `tests=47 skipped=5`）；
+跳过的是五条只在扩展存在时才有意义的用例：真 GIN 索引、自建 schema 与扩展被删、预装扩展不被删、外部占用时降级中止、占用检查只报外部对象。
 
 ### 反向验证（CHECK 真的在拦）
 

@@ -466,3 +466,84 @@ def test_trgm_switch_neither_creates_nor_removes_schema(db_url, alembic_cfg, mon
         assert _trgm_state(engine)[:2] == (False, None)
     finally:
         engine.dispose()
+def test_downgrade_refuses_to_drop_an_extension_that_is_still_in_use(
+    engine, alembic_cfg, migrated, trigram_switch_cleared
+):
+    """A downgrade stops when somebody else still uses the pg_trgm extension.
+
+    The destructive step of ``release_pg_trgm`` is guarded by an occupancy
+    check: before the extension is dropped, the catalogue is asked which
+    objects outside this migration depend on it.  An index on a *foreign*
+    table that uses the trigram operator class is such an object, so the
+    downgrade raises instead of dropping the extension under the index.
+    After the index is dropped the same downgrade succeeds and removes the
+    extension and its schema.
+    """
+
+    if not _server_has_pg_trgm(engine):
+        pytest.skip("the server ships no contrib, so no extension is installed")
+
+    with engine.begin() as conn:
+        conn.execute(text("CREATE SCHEMA IF NOT EXISTS other_leads"))
+        conn.execute(
+            text("CREATE TABLE other_leads.company (company_name text)")
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX other_leads_company_trgm ON other_leads.company "
+                "USING gin (company_name trgm.gin_trgm_ops)"
+            )
+        )
+
+    with pytest.raises(RuntimeError) as caught:
+        command.downgrade(alembic_cfg, "base")
+    message = str(caught.value)
+    assert "cannot be released" in message, message
+    assert "other_leads_company_trgm" in message, message
+
+    # The extension and the schema are still there: the downgrade refused.
+    schema, ext_schema, _comment = _trgm_state(engine)
+    assert (schema, ext_schema) == (True, "trgm")
+
+    # Once the foreign index is gone the very same downgrade succeeds.
+    with engine.begin() as conn:
+        conn.execute(text("DROP SCHEMA other_leads CASCADE"))
+    command.downgrade(alembic_cfg, "base")
+    schema, ext_schema, _comment = _trgm_state(engine)
+    assert schema is False, "trgm schema removed once nothing depends on it"
+    assert ext_schema is None, "pg_trgm extension removed once nothing depends on it"
+    command.upgrade(alembic_cfg, "head")
+    command.check(alembic_cfg)
+
+
+def test_occupancy_check_lists_only_foreign_users(engine, migrated):
+    """The occupancy check sees a foreign index and nothing of our own.
+
+    The table and its own trigram index are dropped before the check runs, so
+    a healthy database reports no blocker at all; a foreign index on another
+    table is reported by name.
+    """
+
+    from crm.migrations.helpers import trgm_external_dependents
+
+    if not _server_has_pg_trgm(engine):
+        pytest.skip("the server ships no contrib, so no extension is installed")
+
+    with engine.connect() as conn:
+        assert trgm_external_dependents(conn) == []
+
+    with engine.begin() as conn:
+        conn.execute(text("CREATE SCHEMA IF NOT EXISTS other_leads"))
+        conn.execute(
+            text("CREATE TABLE other_leads.company (company_name text)")
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX other_leads_company_trgm ON other_leads.company "
+                "USING gin (company_name trgm.gin_trgm_ops)"
+            )
+        )
+    with engine.connect() as conn:
+        blockers = trgm_external_dependents(conn)
+    assert any("other_leads_company_trgm" in b for b in blockers), blockers
+

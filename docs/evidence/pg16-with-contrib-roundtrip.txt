@@ -1,102 +1,61 @@
+# PostgreSQL 16.16 with contrib — the whole migration round trip
+#
+# Every step below was executed against the official postgres:16 container
+# (PostgreSQL 16.16, pg_trgm 1.6 available).  The database name is written as a
+# bracketed label; the host and the password are never recorded.
+# EXIT= is the real exit code of each command.
+
 === step: reset the database ===
-$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d postgres -c 'DROP DATABASE IF EXISTS trgm_check WITH (FORCE)' -c 'CREATE DATABASE trgm_check'
+$ docker exec -e PGPASSWORD=postgres pg16trgm psql -X -U postgres -d postgres -c 'DROP DATABASE IF EXISTS crm2772_r3 WITH (FORCE)' -c 'CREATE DATABASE crm2772_r3'
 DROP DATABASE
 CREATE DATABASE
 EXIT=0
 
+=== step: pg_trgm availability (the hard prerequisite of this migration) ===
+$ docker exec -e PGPASSWORD=postgres pg16trgm psql -X -U postgres -d crm2772_r3 -c 'SELECT name, default_version FROM pg_available_extensions WHERE name = 'pg_trgm''
+name   | default_version 
+---------+-----------------
+ pg_trgm | 1.6
+(1 row)
+EXIT=0
+
 === step: create the later crm_interaction table (owned by the interaction ticket) ===
-$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm_check -c 'CREATE TABLE crm_interaction (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), org_id uuid NOT NULL, lead_id uuid, channel varchar(20) NOT NULL, occurred_at timestamptz NOT NULL DEFAULT now(), summary text)'
+$ docker exec -e PGPASSWORD=postgres pg16trgm psql -X -U postgres -d crm2772_r3 -c 'CREATE TABLE crm_interaction (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), org_id uuid NOT NULL, lead_id uuid, channel varchar(20) NOT NULL, occurred_at timestamptz NOT NULL DEFAULT now(), summary text)'
 CREATE TABLE
 EXIT=0
 
-=== step: alembic upgrade head again (attaches the FK to the new table) ===
-$ DATABASE_URL=<trgm_check> -m alembic upgrade head
+=== step: alembic upgrade head ===
+$ DATABASE_URL=<<crm2772_r3>> python -m alembic upgrade head
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running upgrade  -> 0001_lead_table, crm_lead: lead table + crm_interaction.lead_id foreign key (S2-CRM-005)
+INFO  [alembic.runtime.migration] Running upgrade 0001_lead_table -> 0002_interaction_lead_fk, crm_interaction.lead_id -> crm_lead.id once crm_interaction exists (S2-CRM-005)
 EXIT=0
 
-=== step: crm_interaction foreign keys after upgrade head again ===
-$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm_check -c 'SELECT conname, pg_get_constraintdef(oid), confdeltype FROM pg_constraint WHERE conrelid = 'crm_interaction'::regclass AND contype = 'f''
-               conname               |                       pg_get_constraintdef                       | confdeltype 
+=== step: pg_indexes after upgrade ===
+$ docker exec -e PGPASSWORD=postgres pg16trgm psql -X -U postgres -d crm2772_r3 -c 'SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'crm_lead' ORDER BY indexname'
+indexname            |                                                               indexdef                                                               
+---------------------------------+--------------------------------------------------------------------------------------------------------------------------------------
+ ix_crm_lead_company_name_prefix | CREATE INDEX ix_crm_lead_company_name_prefix ON public.crm_lead USING btree (company_name text_pattern_ops)
+ ix_crm_lead_company_name_trgm   | CREATE INDEX ix_crm_lead_company_name_trgm ON public.crm_lead USING gin (company_name trgm.gin_trgm_ops)
+ ix_crm_lead_org_mobile          | CREATE INDEX ix_crm_lead_org_mobile ON public.crm_lead USING btree (org_id, mobile) WHERE (mobile IS NOT NULL)
+ ix_crm_lead_org_owner_status    | CREATE INDEX ix_crm_lead_org_owner_status ON public.crm_lead USING btree (org_id, owner_user_id, status)
+ ix_crm_lead_org_status_due      | CREATE INDEX ix_crm_lead_org_status_due ON public.crm_lead USING btree (org_id, status, follow_up_due_at) WHERE (deleted_at IS NULL)
+ pk_crm_lead                     | CREATE UNIQUE INDEX pk_crm_lead ON public.crm_lead USING btree (id)
+(6 rows)
+EXIT=0
+
+=== step: crm_interaction foreign keys after upgrade ===
+$ docker exec -e PGPASSWORD=postgres pg16trgm psql -X -U postgres -d crm2772_r3 -c 'SELECT conname, pg_get_constraintdef(oid), confdeltype FROM pg_constraint WHERE conrelid = 'crm_interaction'::regclass AND contype = 'f''
+conname               |                       pg_get_constraintdef                       | confdeltype 
 -------------------------------------+------------------------------------------------------------------+-------------
  fk_crm_interaction_lead_id_crm_lead | FOREIGN KEY (lead_id) REFERENCES crm_lead(id) ON DELETE SET NULL | n
 (1 row)
 EXIT=0
 
-=== step: pg_indexes after upgrade ===
-$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm_check -c 'SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'crm_lead' ORDER BY indexname'
-            indexname            |                                                               indexdef                                                               
----------------------------------+--------------------------------------------------------------------------------------------------------------------------------------
- ix_crm_lead_company_name_prefix | CREATE INDEX ix_crm_lead_company_name_prefix ON public.crm_lead USING btree (company_name text_pattern_ops)
- ix_crm_lead_company_name_trgm   | CREATE INDEX ix_crm_lead_company_name_trgm ON public.crm_lead USING gin (company_name trgm.gin_trgm_ops)
- ix_crm_lead_org_mobile          | CREATE INDEX ix_crm_lead_org_mobile ON public.crm_lead USING btree (org_id, mobile) WHERE (mobile IS NOT NULL)
- ix_crm_lead_org_owner_status    | CREATE INDEX ix_crm_lead_org_owner_status ON public.crm_lead USING btree (org_id, owner_user_id, status)
- ix_crm_lead_org_status_due      | CREATE INDEX ix_crm_lead_org_status_due ON public.crm_lead USING btree (org_id, status, follow_up_due_at) WHERE (deleted_at IS NULL)
- pk_crm_lead                     | CREATE UNIQUE INDEX pk_crm_lead ON public.crm_lead USING btree (id)
-(6 rows)
-EXIT=0
-
-=== step: alembic downgrade -1 (drops the attached FK) ===
-$ DATABASE_URL=<trgm_check> -m alembic downgrade -1
-EXIT=0
-
-=== step: crm_interaction foreign keys after downgrade -1 ===
-$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm_check -c 'SELECT count(*) AS fk_count FROM pg_constraint WHERE conrelid = 'crm_interaction'::regclass AND contype = 'f''
- fk_count 
-----------
-        0
-(1 row)
-EXIT=0
-
-=== step: crm_lead table survives the downgrade -1 ===
-$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm_check -c 'SELECT to_regclass('public.crm_lead') AS lead_table, to_regclass('public.crm_interaction') AS interaction_table'
- lead_table | interaction_table 
-------------+-------------------
- crm_lead   | crm_interaction
-(1 row)
-EXIT=0
-
-=== step: pg_indexes after downgrade -1 ===
-$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm_check -c 'SELECT indexname FROM pg_indexes WHERE tablename = 'crm_lead' ORDER BY indexname'
-            indexname            
----------------------------------
- ix_crm_lead_company_name_prefix
- ix_crm_lead_company_name_trgm
- ix_crm_lead_org_mobile
- ix_crm_lead_org_owner_status
- ix_crm_lead_org_status_due
- pk_crm_lead
-(6 rows)
-EXIT=0
-
-=== step: alembic upgrade head again ===
-$ DATABASE_URL=<trgm_check> -m alembic upgrade head
-EXIT=0
-
-=== step: alembic check ===
-$ DATABASE_URL=<trgm_check> -m alembic check
-No new upgrade operations detected.
-EXIT=0
-
-=== step: alembic current ===
-$ DATABASE_URL=<trgm_check> -m alembic current
-0002_interaction_lead_fk (head)
-EXIT=0
-
-=== step: pg_indexes final ===
-$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm_check -c 'SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'crm_lead' ORDER BY indexname'
-            indexname            |                                                               indexdef                                                               
----------------------------------+--------------------------------------------------------------------------------------------------------------------------------------
- ix_crm_lead_company_name_prefix | CREATE INDEX ix_crm_lead_company_name_prefix ON public.crm_lead USING btree (company_name text_pattern_ops)
- ix_crm_lead_company_name_trgm   | CREATE INDEX ix_crm_lead_company_name_trgm ON public.crm_lead USING gin (company_name trgm.gin_trgm_ops)
- ix_crm_lead_org_mobile          | CREATE INDEX ix_crm_lead_org_mobile ON public.crm_lead USING btree (org_id, mobile) WHERE (mobile IS NOT NULL)
- ix_crm_lead_org_owner_status    | CREATE INDEX ix_crm_lead_org_owner_status ON public.crm_lead USING btree (org_id, owner_user_id, status)
- ix_crm_lead_org_status_due      | CREATE INDEX ix_crm_lead_org_status_due ON public.crm_lead USING btree (org_id, status, follow_up_due_at) WHERE (deleted_at IS NULL)
- pk_crm_lead                     | CREATE UNIQUE INDEX pk_crm_lead ON public.crm_lead USING btree (id)
-(6 rows)
-EXIT=0
-
-=== step: check constraint count ===
-$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm_check -c 'SELECT contype, count(*) FROM pg_constraint WHERE conrelid = 'crm_lead'::regclass GROUP BY contype ORDER BY contype'
- contype | count 
+=== step: check constraint count on crm_lead ===
+$ docker exec -e PGPASSWORD=postgres pg16trgm psql -X -U postgres -d crm2772_r3 -c 'SELECT contype, count(*) FROM pg_constraint WHERE conrelid = 'crm_lead'::regclass GROUP BY contype ORDER BY contype'
+contype | count 
 ---------+-------
  c       |    10
  f       |     1
@@ -104,10 +63,89 @@ $ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm
 (3 rows)
 EXIT=0
 
-=== step: crm_interaction foreign keys ===
-$ docker exec -e PGPASSWORD=postgres pg16-trgm-check psql -X -U postgres -d trgm_check -c 'SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'crm_interaction'::regclass AND contype = 'f''
-               conname               |                       pg_get_constraintdef                       
--------------------------------------+------------------------------------------------------------------
- fk_crm_interaction_lead_id_crm_lead | FOREIGN KEY (lead_id) REFERENCES crm_lead(id) ON DELETE SET NULL
+=== step: alembic downgrade -1 (drops the attached FK) ===
+$ DATABASE_URL=<<crm2772_r3>> python -m alembic downgrade -1
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running downgrade 0002_interaction_lead_fk -> 0001_lead_table, crm_interaction.lead_id -> crm_lead.id once crm_interaction exists (S2-CRM-005)
+EXIT=0
+
+=== step: crm_interaction foreign keys after downgrade -1 ===
+$ docker exec -e PGPASSWORD=postgres pg16trgm psql -X -U postgres -d crm2772_r3 -c 'SELECT count(*) AS fk_count FROM pg_constraint WHERE conrelid = 'crm_interaction'::regclass AND contype = 'f''
+fk_count 
+----------
+        0
 (1 row)
 EXIT=0
+
+=== step: alembic upgrade head again ===
+$ DATABASE_URL=<<crm2772_r3>> python -m alembic upgrade head
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running upgrade 0001_lead_table -> 0002_interaction_lead_fk, crm_interaction.lead_id -> crm_lead.id once crm_interaction exists (S2-CRM-005)
+EXIT=0
+
+=== step: alembic check (zero drift) ===
+$ DATABASE_URL=<<crm2772_r3>> python -m alembic check
+No new upgrade operations detected.
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.plugins] setting up autogenerate plugin alembic.autogenerate.schemas
+INFO  [alembic.runtime.plugins] setting up autogenerate plugin alembic.autogenerate.tables
+INFO  [alembic.runtime.plugins] setting up autogenerate plugin alembic.autogenerate.types
+INFO  [alembic.runtime.plugins] setting up autogenerate plugin alembic.autogenerate.constraints
+INFO  [alembic.runtime.plugins] setting up autogenerate plugin alembic.autogenerate.defaults
+INFO  [alembic.runtime.plugins] setting up autogenerate plugin alembic.autogenerate.comments
+EXIT=0
+
+=== step: alembic current ===
+$ DATABASE_URL=<<crm2772_r3>> python -m alembic current
+0002_interaction_lead_fk (head)
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+EXIT=0
+
+=== step: alembic downgrade base (the extension and its schema go with the table) ===
+$ DATABASE_URL=<<crm2772_r3>> python -m alembic downgrade base
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running downgrade 0002_interaction_lead_fk -> 0001_lead_table, crm_interaction.lead_id -> crm_lead.id once crm_interaction exists (S2-CRM-005)
+INFO  [alembic.runtime.migration] Running downgrade 0001_lead_table -> , crm_lead: lead table + crm_interaction.lead_id foreign key (S2-CRM-005)
+EXIT=0
+
+=== step: nothing is left behind ===
+$ docker exec -e PGPASSWORD=postgres pg16trgm psql -X -U postgres -d crm2772_r3 -c 'SELECT to_regclass('public.crm_lead') AS lead_table, to_regnamespace('trgm') AS trgm_schema'
+lead_table | trgm_schema 
+------------+-------------
+            | 
+(1 row)
+EXIT=0
+
+$ docker exec -e PGPASSWORD=postgres pg16trgm psql -X -U postgres -d crm2772_r3 -c 'SELECT count(*) AS pg_trgm_left FROM pg_extension WHERE extname = 'pg_trgm''
+pg_trgm_left 
+--------------
+            0
+(1 row)
+EXIT=0
+
+=== step: alembic upgrade head once more (rebuild, including the extension) ===
+$ DATABASE_URL=<<crm2772_r3>> python -m alembic upgrade head
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running upgrade  -> 0001_lead_table, crm_lead: lead table + crm_interaction.lead_id foreign key (S2-CRM-005)
+INFO  [alembic.runtime.migration] Running upgrade 0001_lead_table -> 0002_interaction_lead_fk, crm_interaction.lead_id -> crm_lead.id once crm_interaction exists (S2-CRM-005)
+EXIT=0
+
+=== step: alembic check after the rebuild ===
+$ DATABASE_URL=<<crm2772_r3>> python -m alembic check
+No new upgrade operations detected.
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.plugins] setting up autogenerate plugin alembic.autogenerate.schemas
+INFO  [alembic.runtime.plugins] setting up autogenerate plugin alembic.autogenerate.tables
+INFO  [alembic.runtime.plugins] setting up autogenerate plugin alembic.autogenerate.types
+INFO  [alembic.runtime.plugins] setting up autogenerate plugin alembic.autogenerate.constraints
+INFO  [alembic.runtime.plugins] setting up autogenerate plugin alembic.autogenerate.defaults
+INFO  [alembic.runtime.plugins] setting up autogenerate plugin alembic.autogenerate.comments
+EXIT=0
+

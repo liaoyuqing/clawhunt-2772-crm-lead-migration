@@ -1,8 +1,11 @@
-﻿$ python -m pytest tests -p no:cacheprovider -rfEs --no-header --junitxml=<junit path>
-......................................s...ss.                            [100%]
----------- junit report written --------------
+$ python -m pytest tests -p no:cacheprovider --no-header -rfEs
+......................................s...ss.ss                          [100%]
 =========================== short test summary info ===========================
 SKIPPED [1] tests\test_migration_roundtrip.py:285: the server ships no contrib, so no GIN index can exist
 SKIPPED [1] tests\test_migration_roundtrip.py:409: the server ships no contrib, so no extension is installed
 SKIPPED [1] tests\test_migration_roundtrip.py:432: the server ships no contrib, so no extension can be installed
-42 passed, 3 skipped in 21.79s
+SKIPPED [1] tests\test_migration_roundtrip.py:484: the server ships no contrib, so no extension is installed
+SKIPPED [1] tests\test_migration_roundtrip.py:530: the server ships no contrib, so no extension is installed
+42 passed, 5 skipped in 19.95s
+
+EXIT=0

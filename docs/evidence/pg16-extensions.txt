@@ -1,33 +1,55 @@
-# PostgreSQL 16 extension inventory of the machine used for local evidence
+# Extension inventory of the two local PostgreSQL 16.16 instances
 
-Captured on the local PostgreSQL 16.16 instance with:
+Two containers were used for the evidence in this directory.  Both run
+PostgreSQL 16.16 (Debian build); they differ only in whether the image ships
+the contrib extension files.
 
-    psql -h HOST -p PORT -U USER -d postgres \
-         -c "SELECT name, default_version, installed_version FROM pg_available_extensions ORDER BY 1;"
+## A. `postgres:16` — with contrib (the reference server for this ticket)
 
-Real output (2026-12-07, EXIT=0):
+    psql -U postgres -tAc "SELECT name, default_version FROM pg_available_extensions WHERE name = 'pg_trgm'"
+    pg_trgm|1.6
 
-      name   | default_version | installed_version
-    ---------+-----------------+-------------------
-     plpgsql | 1.0             | 1.0
-     vector  | 0.8.7           |
-    (2 rows)
+Real output (EXIT=0): `pg_trgm|1.6`.
 
-## What this means
+This is the official image, unmodified.  It already carries the extension
+files — no package has to be installed:
 
-* `pg_trgm` is NOT available on this build: the server was installed without the
-  contrib package, so `CREATE EXTENSION pg_trgm` cannot succeed here.  This is an
-  environment fact about the machine, not a property of the migration.
-* `pg_available_extensions` lists what the server *can* install; `installed_version`
-  is empty for `vector`, which is therefore present in the catalogue but not created.
-* The migration treats `pg_trgm` as a hard prerequisite: on this server
-  `alembic upgrade head` stops with an actionable message and leaves no table behind
-  (`test_upgrade_stops_without_pg_trgm_and_leaves_nothing_behind`).
-* Everything else (columns, the ten CHECK constraints, the self reference, the three
-  composite indexes, the `crm_interaction` foreign key and the whole downgrade path)
-  is exercised on this server by the round-trip suite, with the company-name index
-  statements pinned off by the test-only switch described in the README.  The switch
-  is off by default and no deployment sets it.
-* A server with contrib (a stock `postgres:16` image plus `postgresql-16-contrib`, as
-  configured in `.github/workflows/ci.yml`) installs the real extension and builds
-  `GIN (company_name trgm.gin_trgm_ops)`; the same tests then assert that index.
+    dpkg -S /usr/share/postgresql/16/extension/pg_trgm.control
+    postgresql-16: /usr/share/postgresql/16/extension/pg_trgm.control
+
+Real output (EXIT=0).  `postgresql-16` **Provides: postgresql-contrib-16**, so
+on Debian and PGDG the contrib files are part of the server package itself.
+There is no separate `postgresql-16-contrib` package to install —
+`apt-cache policy postgresql-contrib-16` reports `Candidate: (none)` on this
+repository, while `apt-get install -s postgresql-contrib-16` succeeds only
+because it resolves to the already-installed `postgresql-16`.  On Ubuntu the
+meta package `postgresql-contrib` `Depends: postgresql-contrib-16`, so
+installing `postgresql-contrib` is the working command there.
+
+## B. `postgres:16` — without contrib (the negative control)
+
+    psql -U postgres -tAc "SELECT name, default_version FROM pg_available_extensions WHERE name = 'pg_trgm'"
+    (no rows)
+
+    ls /usr/share/postgresql/16/extension/ | grep -i trgm || echo NO_TRGM_FILES
+    NO_TRGM_FILES
+
+The extension files were removed from this container on purpose, so it behaves
+like a server built without contrib.  Everything in
+`pg16-without-contrib-*.txt` and `pg16-without-contrib-upgrade-blocked.txt`
+was recorded on it.
+
+## Why both are kept
+
+* Server A proves the real GIN trigram index and the prefix index exist, and
+  that the whole round trip and the constraint checks run against the
+  extension;
+* server B proves the hard requirement: with no contrib the upgrade stops
+  before the table is created and leaves nothing behind
+  (`test_upgrade_stops_without_pg_trgm_and_leaves_nothing_behind`), and the
+  remaining DDL can still be round-tripped when the test-only switch pins the
+  two company-name index statements off.
+
+Neither container is reachable from outside this machine; the connection
+string is never written down (it is read from `DATABASE_URL`) and the
+password is the throw-away one of a local container.

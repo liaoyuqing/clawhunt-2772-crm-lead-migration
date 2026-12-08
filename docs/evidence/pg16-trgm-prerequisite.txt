@@ -1,0 +1,66 @@
+# The pg_trgm prerequisite, checked before the migration runs
+#
+# pg_trgm is a hard prerequisite of this ticket: the company-name GIN
+# trigram index cannot be built without it.  These are the positive steps
+# an operator follows, each verified on this machine.
+
+=== 1. the official postgres:16 image already ships pg_trgm ===
+$ docker run --rm postgres:16 sh -c "ls /usr/share/postgresql/16/extension/ | grep -i trgm"
+
+pg_trgm--1.0--1.1.sql
+pg_trgm--1.1--1.2.sql
+pg_trgm--1.2--1.3.sql
+pg_trgm--1.3--1.4.sql
+pg_trgm--1.3.sql
+pg_trgm--1.4--1.5.sql
+pg_trgm--1.5--1.6.sql
+pg_trgm.control
+EXIT=0
+
+$ docker exec pg16trgm dpkg -S /usr/share/postgresql/16/extension/pg_trgm.control
+
+postgresql-16: /usr/share/postgresql/16/extension/pg_trgm.control
+EXIT=0
+
+$ docker exec pg16trgm apt-cache policy postgresql-contrib-16
+
+postgresql-contrib-16:
+  Installed: (none)
+  Candidate: (none)
+  Version table:
+EXIT=0
+
+$ docker exec pg16trgm apt-cache show postgresql-16 | grep -i provides
+
+Provides: postgresql-16-jit-llvm (= 19), postgresql-contrib-16
+ This package provides the database server for PostgreSQL 16.
+Provides: postgresql-16-jit-llvm (= 19), postgresql-contrib-16
+ This package provides the database server for PostgreSQL 16.
+Provides: postgresql-16-jit-llvm (= 19), postgresql-contrib-16
+ This package provides the database server for PostgreSQL 16.
+EXIT=0
+
+$ docker exec pg16trgm sh -c 'apt-get install -s postgresql-contrib-16'
+
+Reading package lists...
+Building dependency tree...
+Reading state information...
+postgresql-16 is already the newest version (16.16-1.pgdg13+1).
+0 upgraded, 0 newly installed, 0 to remove and 7 not upgraded.
+EXIT=0
+
+$ docker exec pg16trgm psql -U postgres -tAc "SELECT name, default_version FROM pg_available_extensions WHERE name='pg_trgm'"
+
+pg_trgm|1.6
+EXIT=0
+
+$ docker exec pg16nocontr psql -U postgres -tAc "SELECT name, default_version FROM pg_available_extensions WHERE name='pg_trgm'"
+
+(no rows)
+EXIT=0
+
+$ docker exec pg16nocontr sh -c "ls /usr/share/postgresql/16/extension/ | grep -i trgm || echo NO_TRGM_FILES"
+
+NO_TRGM_FILES
+EXIT=0
+

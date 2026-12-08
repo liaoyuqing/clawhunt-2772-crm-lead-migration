@@ -1,0 +1,54 @@
+# Counter-proof: WITHOUT contrib the upgrade stops and leaves nothing behind
+#
+# This file documents what the migration deliberately does on a server that
+# cannot supply pg_trgm.  It is the negative control of the hard
+# requirement, not the recommended way to run the migration.
+
+=== 2. a server WITHOUT contrib: the upgrade stops and leaves nothing behind ===
+
+This is the counter-proof of the hard requirement: the migration refuses to
+create a weaker index under the same name.  It is NOT the recommended setup.
+
+$ docker exec -e PGPASSWORD=postgres pg16nocontr psql -X -U postgres -d postgres -c 'DROP DATABASE IF EXISTS crm2772_nc WITH (FORCE)' -c 'CREATE DATABASE crm2772_nc'
+DROP DATABASE
+CREATE DATABASE
+NOTICE:  database "crm2772_nc" does not exist, skipping
+EXIT=0
+
+$ docker exec -e PGPASSWORD=postgres pg16nocontr psql -X -U postgres -d crm2772_nc -c 'SELECT count(*) AS available_extensions_with_trgm FROM pg_available_extensions WHERE name = 'pg_trgm''
+available_extensions_with_trgm 
+--------------------------------
+                              0
+(1 row)
+EXIT=0
+
+=== the upgrade must fail, with the actionable message ===
+$ DATABASE_URL=<<crm2772_nc>> python -m alembic upgrade head
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+    ...
+    self.get_context().run_migrations(**kw)
+  File "<path>", line 616, in run_migrations
+    step.migration_fn(**kw)
+  File "<path>", line 193, in upgrade
+    require_pg_trgm()
+  File "<path>", line 161, in require_pg_trgm
+    raise RuntimeError(PG_TRGM_MISSING)
+RuntimeError: pg_trgm extension is not available on this PostgreSQL server. The company-name GIN trigram index is part of this migration, so the upgrade stops here instead of silently creating a weaker index. Get pg_trgm onto the server: the official PostgreSQL 16 image already ships it (check with: SELECT default_version FROM pg_available_extensions WHERE name = 'pg_trgm'), and on Debian or PGDG the extension files are part of the postgresql-16 package itself (dpkg -S .../extension/pg_trgm.control answers with postgresql-16), so installing postgresql-16 is enough; on Ubuntu the meta package postgresql-contrib pulls the matching server package in. Then run the upgrade again.
+EXIT=1
+
+=== nothing was left behind ===
+$ docker exec -e PGPASSWORD=postgres pg16nocontr psql -X -U postgres -d crm2772_nc -c 'SELECT to_regclass('public.crm_lead') AS lead_table, to_regnamespace('trgm') AS trgm_schema, to_regclass('public.alembic_version') AS version_table'
+lead_table | trgm_schema | version_table 
+------------+-------------+---------------
+            |             | 
+(1 row)
+EXIT=0
+
+$ docker exec -e PGPASSWORD=postgres pg16nocontr psql -X -U postgres -d crm2772_nc -c 'SELECT count(*) AS pg_trgm_installed FROM pg_extension WHERE extname = 'pg_trgm''
+pg_trgm_installed 
+-------------------
+                 0
+(1 row)
+EXIT=0
+

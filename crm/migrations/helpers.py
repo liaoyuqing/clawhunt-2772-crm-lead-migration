@@ -9,14 +9,26 @@ from alembic import op
 #: Schema the pg_trgm extension is installed into (never ``public``).
 PG_TRGM_SCHEMA = "trgm"
 
+#: Name of the extension itself (the catalogue calls it extname).
+PG_TRGM_EXTENSION = "pg_trgm"
+
+#: The table this migration owns; its own indexes are not "foreign" users.
+LEAD_TABLE = "crm_lead"
+
 #: Raised (and printed by `alembic upgrade`) when the server cannot supply
 #: the extension.  "%" is escaped because psycopg formats the message.
 PG_TRGM_MISSING = (
-    "pg_trgm extension is not available on this PostgreSQL server. "
-    "Install the contrib package (postgresql-<version>-contrib) or use a "
-    "PostgreSQL build that ships contrib, then run the upgrade again: the "
-    "company-name trigram index is part of this migration and is not "
-    "silently replaced by a weaker index."
+    "pg_trgm extension is not available on this PostgreSQL server. The "
+    "company-name GIN trigram index is part of this migration, so the "
+    "upgrade stops here instead of silently creating a weaker index. Get "
+    "pg_trgm onto the server: the official PostgreSQL 16 image already "
+    "ships it (check with: SELECT default_version FROM "
+    "pg_available_extensions WHERE name = 'pg_trgm'), and on Debian or PGDG "
+    "the extension files are part of the postgresql-16 package itself "
+    "(dpkg -S .../extension/pg_trgm.control answers with postgresql-16), so "
+    "installing postgresql-16 is enough; on Ubuntu the meta package "
+    "postgresql-contrib pulls the matching server package in. Then run the "
+    "upgrade again."
 )
 
 #: Name of the FK that links crm_interaction.lead_id to crm_lead.id.
@@ -42,6 +54,14 @@ PG_TRGM_ELSEWHERE = (
     "it stops instead of reusing or moving an extension it does not own. "
     "Move it first with: ALTER EXTENSION pg_trgm SET SCHEMA %s; "
     "then run the upgrade again."
+)
+
+#: Raised when objects outside this migration still use the pg_trgm extension.
+PG_TRGM_IN_USE = (
+    "pg_trgm cannot be released because %d object(s) outside this migration "
+    "still depend on it: %s. The downgrade stops instead of dropping the "
+    "extension under them; drop or repoint those objects first, then run the "
+    "downgrade again."
 )
 
 
@@ -154,6 +174,64 @@ def require_pg_trgm() -> None:
     trgm_opclass()  # raises when the extension landed without its operator class
 
 
+def trgm_external_dependents(conn) -> list[str]:
+    """Objects outside this migration that still depend on pg_trgm.
+
+    The extension installs an operator class, operators and functions; those
+    are *members* of the extension and disappear together with it.  What has to
+    be checked before a DROP are the objects built on top of them that are
+    **not** owned by the extension: an index on another table that uses
+    trgm.gin_trgm_ops, a function that calls similarity(), a view on such a
+    table.
+
+    pg_depend is asked twice.  The first pass collects the members of the
+    extension (deptype = e); the second pass collects everything that depends
+    on one of those members with a *normal* dependency (deptype = n) and is
+    not itself a member.  The support functions of an operator class
+    (pg_amproc) and the operator / operator-family wiring (pg_amop,
+    pg_opfamily) are the extension's own bookkeeping and are left out:
+    PostgreSQL reports them as members of the extension, not as users of it.
+
+    Returns a list of human readable names; empty when nothing outside this
+    migration uses the extension.
+    """
+
+    row = conn.exec_driver_sql(
+        "SELECT oid FROM pg_extension WHERE extname = %s", (PG_TRGM_EXTENSION,)
+    ).first()
+    if row is None:
+        return []
+    extension_oid = row[0]
+    return [
+        f"{kind} {name}"
+        for name, kind in conn.exec_driver_sql(
+            "SELECT pg_describe_object(d.classid, d.objid, d.objsubid), "
+            "       d.classid::regclass::text "
+            "  FROM pg_depend d "
+            "  JOIN (SELECT classid, objid FROM pg_depend "
+            "         WHERE refclassid = 'pg_extension'::regclass "
+            "           AND refobjid = %s AND deptype = 'e') m "
+            "    ON m.classid = d.refclassid AND m.objid = d.refobjid "
+            " WHERE d.deptype = 'n' "
+            "   AND d.classid NOT IN ('pg_amproc'::regclass, "
+            "                         'pg_amop'::regclass, "
+            "                         'pg_opfamily'::regclass) "
+            "   AND NOT (d.classid = 'pg_class'::regclass "
+            "         AND EXISTS (SELECT 1 FROM pg_index i "
+            "                       WHERE i.indexrelid = d.objid "
+            "                         AND i.indrelid = to_regclass(%s))) "
+            "   AND NOT EXISTS (SELECT 1 FROM pg_depend own "
+            "                    WHERE own.classid = d.classid "
+            "                      AND own.objid = d.objid "
+            "                      AND own.refclassid = 'pg_extension'::regclass "
+            "                      AND own.refobjid = %s "
+            "                      AND own.deptype = 'e') "
+            " ORDER BY 1",
+            (extension_oid, LEAD_TABLE, extension_oid),
+        ).all()
+    ]
+
+
 def release_pg_trgm(conn) -> None:
     """Remove the extension and the schema *if this migration created them*.
 
@@ -177,7 +255,19 @@ def release_pg_trgm(conn) -> None:
     ).scalar()
     if comment != TRGM_SCHEMA_OWNER:
         return  # not ours: never touch a pre-installed extension or schema
-    conn.exec_driver_sql("DROP EXTENSION IF EXISTS pg_trgm")
+
+    # Occupancy check before the destructive step: if somebody built an index,
+    # a function or a view on top of the extension, the downgrade stops with a
+    # readable error instead of dropping the extension under their feet.  The
+    # table and its own indexes are already gone at this point, so anything
+    # still listed here belongs to somebody else.
+    blockers = trgm_external_dependents(conn)
+    if blockers:
+        raise RuntimeError(
+            PG_TRGM_IN_USE % (len(blockers), ", ".join(blockers))
+        )
+
+    conn.exec_driver_sql(f"DROP EXTENSION IF EXISTS {PG_TRGM_EXTENSION}")
     conn.exec_driver_sql(f"DROP SCHEMA IF EXISTS {PG_TRGM_SCHEMA}")
 
 

@@ -1,4 +1,11 @@
-﻿[REJECTED] status=assigned without an owner
+# Raw SQL injected into a migrated crm_lead table (PostgreSQL 16.16)
+#
+# The five violating statements are the same ones the test suite executes;
+# the constraint name and the SQLSTATE come from psycopg's diag, i.e. from
+# the server, not from a Python-side check.
+
+=== step: the five violating statements are refused by the database ===
+[REJECTED] status=assigned without an owner
            SQLSTATE=23514 constraint=ck_crm_lead_owner_required
            message=new row for relation "crm_lead" violates check constraint "ck_crm_lead_owner_required"
 [REJECTED] initial_score = -1
@@ -13,5 +20,8 @@
 [REJECTED] update sets initial_score = 101 on a legal row
            SQLSTATE=23514 constraint=ck_crm_lead_initial_score_range
            message=new row for relation "crm_lead" violates check constraint "ck_crm_lead_initial_score_range"
+
+=== step: the legal rows are stored ===
 [ACCEPTED] assigned with an owner, initial_score 0 and 100
-rows in crm_lead after the 5 rejected inserts and the 3 legal ones: 3
+rows in crm_lead after the 5 rejected statements and the 3 legal ones: 3
+rejected=5  accepted=3

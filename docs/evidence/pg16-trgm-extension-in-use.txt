@@ -1,0 +1,72 @@
+# The downgrade refuses to drop pg_trgm while somebody else still uses it
+#
+# Real run on PostgreSQL 16.16 with contrib: a foreign GIN index on
+# trgm.gin_trgm_ops blocks the destructive step with a readable message; the
+# extension and its schema survive; after the foreign object is gone the very
+# same downgrade completes.
+
+=== 3. the downgrade refuses to drop an extension that is still in use ===
+
+$ docker exec -e PGPASSWORD=postgres pg16trgm psql -X -U postgres -d postgres -c 'DROP DATABASE IF EXISTS crm2772_inuse WITH (FORCE)' -c 'CREATE DATABASE crm2772_inuse'
+DROP DATABASE
+CREATE DATABASE
+NOTICE:  database "crm2772_inuse" does not exist, skipping
+EXIT=0
+
+=== step: upgrade head (installs pg_trgm into its own trgm schema) ===
+$ DATABASE_URL=<<crm2772_inuse>> python -m alembic upgrade head
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running upgrade  -> 0001_lead_table, crm_lead: lead table + crm_interaction.lead_id foreign key (S2-CRM-005)
+INFO  [alembic.runtime.migration] Running upgrade 0001_lead_table -> 0002_interaction_lead_fk, crm_interaction.lead_id -> crm_lead.id once crm_interaction exists (S2-CRM-005)
+EXIT=0
+
+$ docker exec -e PGPASSWORD=postgres pg16trgm psql -X -U postgres -d crm2772_inuse -c 'SELECT n.nspname AS extension_schema, obj_description(n.oid, 'pg_namespace') AS owner_marker FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pg_trgm''
+extension_schema |                    owner_marker                     
+------------------+-----------------------------------------------------
+ trgm             | clawhunt-2772:s2-crm-005:created-by-0001_lead_table
+(1 row)
+EXIT=0
+
+=== step: somebody else builds an index on the extension (a foreign table) ===
+$ python -c '<create schema other_leads, table other_leads.company, GIN index on trgm.gin_trgm_ops>'
+index created
+EXIT=0
+
+=== step: alembic downgrade base must refuse ===
+$ DATABASE_URL=<<crm2772_inuse>> python -m alembic downgrade base
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running downgrade 0002_interaction_lead_fk -> 0001_lead_table, crm_interaction.lead_id -> crm_lead.id once crm_interaction exists (S2-CRM-005)
+INFO  [alembic.runtime.migration] Running downgrade 0001_lead_table -> , crm_lead: lead table + crm_interaction.lead_id foreign key (S2-CRM-005)
+    raise RuntimeError(
+RuntimeError: pg_trgm cannot be released because 1 object(s) outside this migration still depend on it: pg_class index other_leads.other_leads_company_trgm. The downgrade stops instead of dropping the extension under them; drop or repoint those objects first, then run the downgrade again.
+EXIT=1
+
+=== step: the extension and its schema survived the refused downgrade ===
+$ docker exec -e PGPASSWORD=postgres pg16trgm psql -X -U postgres -d crm2772_inuse -c 'SELECT to_regnamespace('trgm') AS trgm_schema, (SELECT count(*) FROM pg_extension WHERE extname = 'pg_trgm') AS pg_trgm, to_regclass('public.crm_lead') AS lead_table, to_regclass('other_leads.company') AS foreign_table'
+trgm_schema | pg_trgm | lead_table |    foreign_table    
+-------------+---------+------------+---------------------
+ trgm        |       1 | crm_lead   | other_leads.company
+(1 row)
+EXIT=0
+
+=== step: once the foreign index is gone the same downgrade succeeds ===
+$ python -c '<drop schema other_leads cascade>'
+foreign schema dropped
+EXIT=0
+
+$ DATABASE_URL=<<crm2772_inuse>> python -m alembic downgrade base
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running downgrade 0002_interaction_lead_fk -> 0001_lead_table, crm_interaction.lead_id -> crm_lead.id once crm_interaction exists (S2-CRM-005)
+INFO  [alembic.runtime.migration] Running downgrade 0001_lead_table -> , crm_lead: lead table + crm_interaction.lead_id foreign key (S2-CRM-005)
+EXIT=0
+
+$ docker exec -e PGPASSWORD=postgres pg16trgm psql -X -U postgres -d crm2772_inuse -c 'SELECT to_regnamespace('trgm') AS trgm_schema, (SELECT count(*) FROM pg_extension WHERE extname = 'pg_trgm') AS pg_trgm'
+trgm_schema | pg_trgm 
+-------------+---------
+             |       0
+(1 row)
+EXIT=0
+

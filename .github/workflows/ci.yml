@@ -7,38 +7,38 @@ on:
 jobs:
   postgres16:
     runs-on: ubuntu-24.04
+    # The job itself runs in a container, which is what lets it reach the
+    # service container through the service label: both containers sit on the
+    # same user-defined bridge network, so no port has to be mapped onto the
+    # runner host.  python:3.11 (the buildpack-deps based tag, not the slim
+    # one) already carries git, which actions/checkout needs inside a
+    # container job.
+    container: python:3.11
     services:
       postgres:
         image: postgres:16
         env:
           POSTGRES_PASSWORD: ci-only-password
           POSTGRES_DB: crm_ci
-        ports:
-          - 5432:5432
         options: >-
           --health-cmd pg_isready
           --health-interval 10s
           --health-timeout 5s
           --health-retries 10
     env:
-      # The service container is reached through the mapped port on the runner
-      # host; the service label is not resolvable from the runner itself.
-      DATABASE_URL: postgresql+psycopg://postgres:ci-only-password@localhost:5432/crm_ci
-      TEST_DATABASE_URL: postgresql+psycopg://postgres:ci-only-password@localhost:5432/crm_ci_template
+      DATABASE_URL: postgresql+psycopg://postgres:ci-only-password@postgres:5432/crm_ci
+      TEST_DATABASE_URL: postgresql+psycopg://postgres:ci-only-password@postgres:5432/crm_ci_template
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
       - name: install Python dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
       # contrib ships pg_trgm, which the migration requires: the GIN trigram
       # index is part of the contract and is never replaced by a B-tree. The
-      # postgres:16 image already carries contrib, so this step verifies the
-      # extension and prepares the template database instead of installing a
-      # package by name.
+      # postgres:16 image already carries the extension files, so this step
+      # verifies the extension and prepares the template database instead of
+      # installing a package by name.
       - name: verify pg_trgm and create the pytest template database
         run: |
           python scripts/ci_preflight.py
