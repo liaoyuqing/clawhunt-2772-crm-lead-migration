@@ -6,15 +6,17 @@ when that variable is absent, from the pytest-postgresql plug-in
 (``--postgresql-host`` / ``--postgresql-port`` / ``--postgresql-password``).
 
 Every migration of the project runs on the fresh database (``upgrade
-head``), a ``crm_interaction`` table is created by a *simulated* later
-CRM ticket, and ``upgrade head`` runs a second time so the cases that need
+head``), the stand-in ``crm_interaction`` that revision 0002 creates is
+replaced by the *simulated* later CRM ticket (the full shape below), and
+``upgrade head`` runs a second time so the cases that need
 ``crm_interaction.lead_id`` see exactly the database a production install
 has.
 
-``crm_interaction`` belongs to another ticket; ``CRM_INTERACTION_DDL`` below is
-the stand-in for it.  On a database where that ticket has not landed yet the
-table is simply absent after ``upgrade head``, which is the state revisions
-0001 and 0002 have to tolerate.
+``crm_interaction`` belongs to another ticket, which declares no dependency on
+this one; revision 0002 therefore creates a marked stand-in table on a
+database where that ticket has not landed yet, and the ``migrated`` fixture
+below swaps in the real shape to prove the foreign key also attaches to a
+table this migration did not create.
 """
 
 from __future__ import annotations
@@ -252,6 +254,8 @@ def migrated(engine: Engine, alembic_cfg: Config) -> Iterator[Engine]:
         command.upgrade(alembic_cfg, "head")
         command.downgrade(alembic_cfg, "base")
         with engine.begin() as conn:
+            # The later ticket lands: replace whatever a previous upgrade left.
+            conn.execute(text("DROP TABLE IF EXISTS crm_interaction"))
             conn.execute(text(CRM_INTERACTION_DDL))
         command.upgrade(alembic_cfg, "head")
         yield engine

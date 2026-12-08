@@ -1,5 +1,12 @@
-$ python -m pytest tests -p no:cacheprovider --no-header -rfEs
-...............................................                          [100%]
-47 passed in 21.63s
+============================= test session starts =============================
+platform win32 -- Python 3.11.9, pytest-8.4.2, pluggy-1.7.0
+rootdir: E:\AI接单\tools\_tmp\repo2772_r5
+configfile: pyproject.toml
+testpaths: tests
+collected 49 items
 
-EXIT=0
+tests\test_lead_constraints.py ..........................                [ 53%]
+tests\test_migration_roundtrip.py .......................                [100%]
+
+- generated xml file: E:\AI接单\tools\_tmp\repo2772_r5\docs\evidence\junit-contrib-final.xml -
+============================= 49 passed in 21.48s =============================

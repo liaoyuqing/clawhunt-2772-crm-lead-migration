@@ -316,3 +316,81 @@ def restore_interaction_comments(captured: tuple[str | None, str | None]) -> Non
         f"COMMENT ON COLUMN crm_interaction.lead_id IS {_literal(captured[1])}"
     )
     conn.exec_driver_sql(f"COMMENT ON TABLE crm_interaction IS {_literal(captured[0])}")
+
+
+#: Comment that marks the stand-in crm_interaction table as this migration's
+#: own.  It is the only proof the table was created here, so a downgrade never
+#: drops a table the interaction ticket created.
+INTERACTION_STUB_COMMENT = "clawhunt-2772:s2-crm-005:interaction-stub"
+
+#: Minimal shape of crm_interaction used when the owning ticket has not landed
+#: yet.  That ticket declares no dependencies ("use an interface stub or mock
+#: if needed"), and AC1/AC4 have to observe the foreign key on any fresh
+#: database, so the revision creates exactly the columns the FK needs plus the
+#: ones the ticket's own cases touch.  The interaction ticket owns every other
+#: column and can extend the table later without touching this revision.
+INTERACTION_STUB_DDL = (
+    "CREATE TABLE crm_interaction ("
+    " id uuid PRIMARY KEY DEFAULT gen_random_uuid(),"
+    " org_id uuid NOT NULL,"
+    " site_id uuid,"
+    " created_at timestamptz NOT NULL DEFAULT now(),"
+    " created_by uuid,"
+    " updated_at timestamptz NOT NULL DEFAULT now(),"
+    " deleted_at timestamptz,"
+    " lead_id uuid,"
+    " channel varchar(20) NOT NULL,"
+    " occurred_at timestamptz NOT NULL DEFAULT now(),"
+    " summary text)"
+)
+
+
+def interaction_table_exists(conn=None) -> bool:
+    """True when crm_interaction is on the search path."""
+
+    conn = conn if conn is not None else op.get_bind()
+    return bool(
+        conn.exec_driver_sql(
+            "SELECT to_regclass('crm_interaction') IS NOT NULL"
+        ).scalar()
+    )
+
+
+def interaction_stub_owned_by_migration(conn=None) -> bool:
+    """True when the table comment proves this migration created the table."""
+
+    conn = conn if conn is not None else op.get_bind()
+    if not interaction_table_exists(conn):
+        return False
+    row = conn.exec_driver_sql(
+        "SELECT obj_description('crm_interaction'::regclass, 'pg_class')"
+    ).first()
+    return bool(row) and row[0] == INTERACTION_STUB_COMMENT
+
+
+def ensure_interaction_table(conn=None) -> bool:
+    """Create the stand-in table when it is absent; True when created.
+
+    A table that is already there -- whichever ticket created it -- is left
+    untouched, so this is safe on a database where the interaction ticket
+    landed before the upgrade.
+    """
+
+    conn = conn if conn is not None else op.get_bind()
+    if interaction_table_exists(conn):
+        return False
+    conn.exec_driver_sql(INTERACTION_STUB_DDL)
+    conn.exec_driver_sql(
+        "COMMENT ON TABLE crm_interaction IS '" + INTERACTION_STUB_COMMENT + "'"
+    )
+    return True
+
+
+def drop_interaction_stub(conn=None) -> bool:
+    """Drop the stand-in table, but only when this migration created it."""
+
+    conn = conn if conn is not None else op.get_bind()
+    if not interaction_stub_owned_by_migration(conn):
+        return False
+    conn.exec_driver_sql("DROP TABLE crm_interaction")
+    return True

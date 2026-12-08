@@ -1,11 +1,12 @@
-$ python -m pytest tests -p no:cacheprovider --no-header -rfEs
-......................................s...ss.ss                          [100%]
-=========================== short test summary info ===========================
-SKIPPED [1] tests\test_migration_roundtrip.py:285: the server ships no contrib, so no GIN index can exist
-SKIPPED [1] tests\test_migration_roundtrip.py:409: the server ships no contrib, so no extension is installed
-SKIPPED [1] tests\test_migration_roundtrip.py:432: the server ships no contrib, so no extension can be installed
-SKIPPED [1] tests\test_migration_roundtrip.py:484: the server ships no contrib, so no extension is installed
-SKIPPED [1] tests\test_migration_roundtrip.py:530: the server ships no contrib, so no extension is installed
-42 passed, 5 skipped in 19.95s
+============================= test session starts =============================
+platform win32 -- Python 3.11.9, pytest-8.4.2, pluggy-1.7.0
+rootdir: E:\AI接单\tools\_tmp\repo2772_r5
+configfile: pyproject.toml
+testpaths: tests
+collected 49 items
 
-EXIT=0
+tests\test_lead_constraints.py ..........................                [ 53%]
+tests\test_migration_roundtrip.py ............s...ss.ss..                [100%]
+
+- generated xml file: E:\AI接单\tools\_tmp\repo2772_r5\docs\evidence\junit-without-contrib-final.xml -
+======================= 44 passed, 5 skipped in 18.93s ========================

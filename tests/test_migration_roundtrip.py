@@ -22,7 +22,11 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 
-from crm.migrations.helpers import TRGM_SCHEMA_OWNER
+from crm.migrations.helpers import (
+    INTERACTION_STUB_COMMENT,
+    TRGM_INDEX_SKIP_ENV_VAR,
+    TRGM_SCHEMA_OWNER,
+)
 from crm.models.interaction import INTERACTION_LEAD_FK
 from tests.support.baseline import build_baseline_model_objects
 from tests.support.constraints import foreign_keys, indexes
@@ -547,3 +551,61 @@ def test_occupancy_check_lists_only_foreign_users(engine, migrated):
         blockers = trgm_external_dependents(conn)
     assert any("other_leads_company_trgm" in b for b in blockers), blockers
 
+# ---------------------------------------------------------------------------
+# Stand-in table: the ticket declares no dependency, AC4 must still hold
+# ---------------------------------------------------------------------------
+def _pin_indexes_off_without_contrib(engine: Engine, monkeypatch) -> None:
+    """On a server without contrib, pin only the extension-backed indexes off."""
+
+    with engine.connect() as conn:
+        has_contrib = bool(
+            conn.execute(
+                text(
+                    "SELECT count(*) FROM pg_available_extensions"
+                    " WHERE name = 'pg_trgm'"
+                )
+            ).scalar()
+        )
+    if not has_contrib:
+        monkeypatch.setenv(TRGM_INDEX_SKIP_ENV_VAR, "1")
+
+
+def test_upgrade_creates_the_stand_in_table_when_absent(engine, alembic_cfg, monkeypatch):
+    """AC4 on a bare database: upgrade head leaves the table and the FK behind."""
+
+    _pin_indexes_off_without_contrib(engine, monkeypatch)
+    command.upgrade(alembic_cfg, "head")
+    with engine.connect() as conn:
+        assert conn.execute(
+            text("SELECT to_regclass('crm_interaction') IS NOT NULL")
+        ).scalar()
+        assert (
+            conn.execute(
+                text("SELECT obj_description('crm_interaction'::regclass, 'pg_class')")
+            ).scalar()
+            == INTERACTION_STUB_COMMENT
+        )
+    assert _has_lead_fk(engine)
+    command.downgrade(alembic_cfg, "base")
+    with engine.connect() as conn:
+        assert not conn.execute(
+            text("SELECT to_regclass('crm_interaction') IS NOT NULL")
+        ).scalar()
+    assert "crm_lead" not in _all_tables(engine)
+
+
+def test_downgrade_keeps_a_table_the_other_ticket_created(engine, alembic_cfg, migrated):
+    """A table this migration did not create survives the full downgrade."""
+
+    command.downgrade(alembic_cfg, "base")
+    with engine.connect() as conn:
+        assert conn.execute(
+            text("SELECT to_regclass('crm_interaction') IS NOT NULL")
+        ).scalar()
+        assert (
+            conn.execute(
+                text("SELECT obj_description('crm_interaction'::regclass, 'pg_class')")
+            ).scalar()
+            is None
+        )
+        assert conn.execute(text("SELECT count(*) FROM crm_interaction")).scalar() == 0
